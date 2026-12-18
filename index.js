@@ -2009,6 +2009,8 @@ async function initDatabase() {
   // wildcards, NFL byes/reseed, MLB byes...), 'standard' = plain top-N per
   // conference seeded 1v8, 2v7, 3v6, 4v5 in a fixed bracket.
   await pool.query(`ALTER TABLE league_custom_settings ADD COLUMN IF NOT EXISTS playoff_bracket_style TEXT NOT NULL DEFAULT 'sport'`);
+  // 7J-WGNEXPIRY: per Hxxdie — commissioner-editable Who's Got Next expiry.
+  await pool.query(`ALTER TABLE league_custom_settings ADD COLUMN IF NOT EXISTS whogotnext_expiry_minutes INTEGER NOT NULL DEFAULT 30`);
   // 7J-AUTOAWARDS: holds the current season's designated MVP until Start
   // New Season archives it into user_season_history.mvp and clears this
   // back out. Champion doesn't need an equivalent — that's derived
@@ -20410,6 +20412,53 @@ if (interaction.commandName === 'avatar') {
       return;
     }
 
+    if (interaction.isStringSelectMenu() && interaction.customId.startsWith('leaguecustom_bracketstyle:')) {
+      const leagueId = interaction.customId.split(':')[1];
+      const league = await getLeagueById(leagueId);
+      if (!league || !(await userCanUseLeagueSetup(interaction, league))) { await interaction.reply({ content: 'You do not have permission to edit this.', ephemeral: true }); return; }
+      const customSettings = await ensureLeagueCustomSettings(league).catch(() => ({}));
+      const nextStyle = interaction.values[0] === 'standard' ? 'standard' : 'sport';
+      if ((customSettings.playoff_bracket_style || 'sport') !== nextStyle) {
+        await pool.query(`UPDATE league_custom_settings SET playoff_bracket_style = $2, updated_at = NOW() WHERE league_id = $1`, [leagueId, nextStyle]);
+        await logLeagueSettingChange(league, interaction.user.id, 'Playoff bracket format', customSettings.playoff_bracket_style || 'sport', nextStyle).catch(() => null);
+      }
+      await showLeagueCustomizationSection(interaction, leagueId, 'playoffs', { update: true });
+      return;
+    }
+
+    // 7J-WGNEXPIRY
+    if (interaction.isButton() && interaction.customId.startsWith('leaguecustom_wgnexpiry_modal:')) {
+      const leagueId = interaction.customId.split(':')[1];
+      const league = await getLeagueById(leagueId);
+      if (!league || !(await userCanUseLeagueSetup(interaction, league))) { await interaction.reply({ content: 'You do not have permission to edit this.', ephemeral: true }); return; }
+      const customSettings = await ensureLeagueCustomSettings(league).catch(() => ({}));
+      const modal = new ModalBuilder()
+        .setCustomId('leaguecustom_wgnexpiry_submit:' + leagueId)
+        .setTitle("Who's Got Next Expiry")
+        .addComponents(new ActionRowBuilder().addComponents(
+          new TextInputBuilder().setCustomId('minutes').setLabel(`Minutes a call stays open (${WHOGOTNEXT_EXPIRY_MIN_MINUTES}-${WHOGOTNEXT_EXPIRY_MAX_MINUTES})`).setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(3).setValue(String(getWhoGotNextExpiryMinutes(customSettings)))
+        ));
+      await interaction.showModal(modal);
+      return;
+    }
+
+    if (interaction.isModalSubmit() && interaction.customId.startsWith('leaguecustom_wgnexpiry_submit:')) {
+      const leagueId = interaction.customId.split(':')[1];
+      const league = await getLeagueById(leagueId);
+      if (!league || !(await userCanUseLeagueSetup(interaction, league))) { await interaction.reply({ content: 'You do not have permission to edit this.', ephemeral: true }); return; }
+      const raw = (interaction.fields.getTextInputValue('minutes') || '').trim();
+      const minutes = /^\d+$/.test(raw) ? Number(raw) : NaN;
+      if (!Number.isInteger(minutes) || minutes < WHOGOTNEXT_EXPIRY_MIN_MINUTES || minutes > WHOGOTNEXT_EXPIRY_MAX_MINUTES) {
+        await interaction.reply({ content: `Enter a whole number of minutes from ${WHOGOTNEXT_EXPIRY_MIN_MINUTES} to ${WHOGOTNEXT_EXPIRY_MAX_MINUTES}.`, ephemeral: true });
+        return;
+      }
+      const customSettings = await ensureLeagueCustomSettings(league).catch(() => ({}));
+      await pool.query(`UPDATE league_custom_settings SET whogotnext_expiry_minutes = $2, updated_at = NOW() WHERE league_id = $1`, [leagueId, minutes]);
+      await logLeagueSettingChange(league, interaction.user.id, "Who's Got Next expiry", `${getWhoGotNextExpiryMinutes(customSettings)} min`, `${minutes} min`).catch(() => null);
+      await showLeagueCustomizationSection(interaction, leagueId, 'season', { update: false });
+      return;
+    }
+
     if (interaction.isButton() && interaction.customId.startsWith('leaguecustom_playoffteams_modal:')) {
       const leagueId = interaction.customId.split(':')[1];
       const league = await getLeagueById(leagueId);
@@ -38391,7 +38440,14 @@ async function getOpenLeagueGames(guildId, leagueId, limit = 15) {
 //   - Who's Got Next -> Accept (auto-creates the matchup, provisional
 //     home/away settled by Coin Toss or a confirmed Swap)
 // ---------------------------------------------------------------------------
-const WHOGOTNEXT_CALL_TTL_MINUTES = 30;
+const WHOGOTNEXT_CALL_TTL_MINUTES = 30; // default — per-league override: league_custom_settings.whogotnext_expiry_minutes
+const WHOGOTNEXT_EXPIRY_MIN_MINUTES = 5;
+const WHOGOTNEXT_EXPIRY_MAX_MINUTES = 240;
+function getWhoGotNextExpiryMinutes(customSettings) {
+  const value = Number(customSettings?.whogotnext_expiry_minutes);
+  if (!Number.isInteger(value)) return WHOGOTNEXT_CALL_TTL_MINUTES;
+  return Math.min(WHOGOTNEXT_EXPIRY_MAX_MINUTES, Math.max(WHOGOTNEXT_EXPIRY_MIN_MINUTES, value));
+}
 const LOGGED_GAME_CONFIRM_HOURS = 24;
 const PROVISIONAL_HOME_AWAY_AUTOLOCK_MINUTES = 10;
 const LEAGUE_RESULTS_PAGE_SIZE = 10;
@@ -38707,7 +38763,8 @@ async function postWhoGotNextCall(interaction, league, team, { respond }) {
   }
 
   const callId = randomUUID();
-  const expiresAt = new Date(Date.now() + WHOGOTNEXT_CALL_TTL_MINUTES * 60 * 1000);
+  const expiryMinutes = getWhoGotNextExpiryMinutes(await ensureLeagueCustomSettings(league).catch(() => null));
+  const expiresAt = new Date(Date.now() + expiryMinutes * 60 * 1000);
   await pool.query(
     `INSERT INTO whogotnext_calls (id, guild_id, league_id, poster_user_id, poster_team_role_id, poster_team_name, channel_id, status, expires_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7, 'open', $8)`,
@@ -38725,7 +38782,7 @@ async function postWhoGotNextCall(interaction, league, team, { respond }) {
     return;
   }
   await pool.query(`UPDATE whogotnext_calls SET message_id = $2 WHERE id = $1`, [callId, sent.id]).catch(() => null);
-  await respond(`🙋 Posted to <#${chatChannel.id}>. It stays open for ${WHOGOTNEXT_CALL_TTL_MINUTES} minutes.`);
+  await respond(`🙋 Posted to <#${chatChannel.id}>. It stays open for ${expiryMinutes} minutes.`);
 }
 
 function buildProvisionalHomeAwayComponents(gameId, disabled = false) {
@@ -84410,6 +84467,7 @@ async function showLeagueCustomizationSection(interaction, leagueId, section, { 
         { name: 'Season Length', value: league.season_length ? `${league.season_length} games` : 'Not set', inline: true },
         { name: 'Schedule Style', value: customSettings.schedule_style === 'structured' ? 'Structured (advance-to-next-opponent + auto threads)' : 'Open (no fixed schedule)', inline: true },
         { name: 'Matchup Frequency', value: `${customSettings.matchup_frequency || 1}x per opponent (structured mode only)`, inline: true },
+        { name: "Who's Got Next Expiry", value: `${getWhoGotNextExpiryMinutes(customSettings)} minutes (open schedule only)`, inline: true },
       )
       .setFooter({ text: 'GG Sports • League Customization' })
       .setTimestamp();
@@ -84422,7 +84480,10 @@ async function showLeagueCustomizationSection(interaction, leagueId, section, { 
       ]);
     components = [
       new ActionRowBuilder().addComponents(styleMenu),
-      new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('leaguecustom_season_modal:' + leagueId).setLabel('Edit Season Length & Matchup Frequency').setStyle(ButtonStyle.Primary)),
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('leaguecustom_season_modal:' + leagueId).setLabel('Edit Season Length & Matchup Frequency').setStyle(ButtonStyle.Primary),
+        new ButtonBuilder().setCustomId('leaguecustom_wgnexpiry_modal:' + leagueId).setLabel("Edit Who's Got Next Expiry").setEmoji('⏱️').setStyle(ButtonStyle.Secondary),
+      ),
       buildLeagueCustomizationBackRow(leagueId),
     ];
   } else if (section === 'standings') {
@@ -84463,17 +84524,48 @@ async function showLeagueCustomizationSection(interaction, leagueId, section, { 
     ];
   } else if (section === 'playoffs') {
     const seriesLengths = Array.isArray(customSettings.playoff_series_lengths) ? customSettings.playoff_series_lengths : [];
+    // 7J-PLAYOFFSTYLE: per Hxxdie — on a sport league (NHL/NFL/MLB/NBA/MLS)
+    // the Seeding Method dropdown was always silently ignored, because the
+    // real-sport format overrides it. Those leagues now get a Bracket
+    // Format dropdown here instead (same setting as the 🧩 toggle on
+    // Operations → Playoffs); generic leagues keep Seeding Method.
+    const sportFormatKey = getPlayoffFormatKey(league);
+    const hasSportFormat = sportFormatKey !== 'generic' && !isMaddenLeague(league);
+    const isStandardStyle = customSettings.playoff_bracket_style === 'standard';
+    const sportLabel = sportFormatKey.toUpperCase();
+    const formatDescription = {
+      nhl: 'top 3 per division + 2 wildcards',
+      nfl: '4 division winners + 3 wildcards, #1 bye, reseed',
+      mlb: '3 division winners + 3 wildcards, top 2 bye',
+      nba: 'top 8 per conference (optional play-in)',
+      mls: 'top 8 per conference',
+    }[sportFormatKey] || 'real league rules';
+    const bracketBoard = await pool.query(`SELECT status FROM league_playoff_brackets WHERE league_id = $1`, [leagueId]).catch(() => ({ rows: [] }));
+    const playoffsRunning = bracketBoard.rows[0]?.status === 'in_progress';
     embed = new EmbedBuilder()
       .setTitle(`🏆 Playoffs • ${league.league_name}`)
       .setColor(0x5865F2)
       .addFields(
-        { name: 'Playoff Teams', value: String(league.playoff_team_count || 8), inline: true },
-        { name: 'Seeding Method', value: customSettings.playoff_seeding_method || 'overall_record', inline: true },
+        { name: 'Playoff Teams', value: String(league.playoff_team_count || 8) + (hasSportFormat && isStandardStyle ? ' (total, split across conferences)' : ''), inline: true },
+        hasSportFormat
+          ? { name: 'Bracket Format', value: isStandardStyle ? 'Standard — by conference, 1v8 · 2v7 · 3v6 · 4v5' : `${sportLabel} format — ${formatDescription}`, inline: true }
+          : { name: 'Seeding Method', value: customSettings.playoff_seeding_method || 'overall_record', inline: true },
         { name: 'Series Length Per Round', value: seriesLengths.length ? seriesLengths.map((n, i) => `Round ${i + 1}: Bo${n}`).join(', ') : 'Not set (defaults to single game)', inline: false },
       )
       .setFooter({ text: 'GG Sports • League Customization' })
       .setTimestamp();
-    const seedMenu = new StringSelectMenuBuilder()
+    if (playoffsRunning) {
+      embed.addFields({ name: '⚠️ Playoffs are in progress', value: 'Format changes apply the next time playoffs start. To re-seed the current bracket, use **Commissioner Panel → Operations → 🏆 Playoffs → ♻️ Regenerate Bracket** (only available before any playoff game is reported).' });
+    }
+    const seedMenu = hasSportFormat
+      ? new StringSelectMenuBuilder()
+        .setCustomId('leaguecustom_bracketstyle:' + leagueId)
+        .setPlaceholder('Choose a bracket format')
+        .addOptions([
+          { label: `${sportLabel} format`, description: formatDescription.slice(0, 100), value: 'sport', default: !isStandardStyle },
+          { label: 'Standard (by conference)', description: '1v8, 2v7, 3v6, 4v5 — Playoff Teams split across conferences', value: 'standard', default: isStandardStyle },
+        ])
+      : new StringSelectMenuBuilder()
       .setCustomId('leaguecustom_seeding:' + leagueId)
       .setPlaceholder('Choose a seeding method')
       .addOptions([
