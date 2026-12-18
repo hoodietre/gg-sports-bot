@@ -82,6 +82,17 @@ const client = new Client({
     // later. GuildMessages (non-privileged) is still needed — ticket
     // evidence and trade-negotiation screenshot detection both read
     // message.attachments, not message.content.
+    // 7J-MESSAGECONTENTRESTORE: per Hxxdie — re-enabled. The note above
+    // assumed message.attachments still arrives without this intent; it
+    // doesn't (Discord blanks content, embeds AND attachments for messages
+    // that don't mention the bot). That silently broke trade-negotiation
+    // screenshot detection, the Offer-a-Trade screenshot step, and ticket
+    // evidence auto-save. MUST also be switched on in the Developer Portal
+    // (Bot -> Privileged Gateway Intents -> Message Content Intent), or
+    // login fails with "Used disallowed intents". Needs justification at
+    // Discord's 100-server verification, same as GuildMembers already does.
+    // Fallback if ever refused: modal file-upload buttons (see tracking doc).
+    GatewayIntentBits.MessageContent,
     // 7J-43ACTIVITY: required for voice-activity tracking — VoiceStateUpdate
     // events simply never fire without this. Not a privileged intent, no
     // Developer Portal toggle needed, just this array entry.
@@ -2227,6 +2238,12 @@ async function initDatabase() {
   // queries (head-to-head) intentionally do NOT filter on it, preserving
   // full history across every season exactly as before.
   await pool.query(`ALTER TABLE league_games ADD COLUMN IF NOT EXISTS archived_at TIMESTAMP`);
+  // 7J-OTLGAMEFLAG: per Hxxdie (live non-Madden season) — the OTL result was
+  // only ever written to league_standings, never to the game row itself, so
+  // Reset/Delete Game had no way to know a loss had been an OTL and always
+  // reversed it as a regular loss (losses -1, loss points) while leaving the
+  // team's otl count inflated forever. Recorded at report time now.
+  await pool.query(`ALTER TABLE league_games ADD COLUMN IF NOT EXISTS loser_otl BOOLEAN NOT NULL DEFAULT FALSE`);
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_league_games_active ON league_games (guild_id, league_id, week_label) WHERE archived_at IS NULL`);
   // 7J-48LOCK: Track H item 26 — anti-late-betting exploit. Authoritative
   // per-game record of whether "Game Started" was pressed, since a single
@@ -4669,12 +4686,10 @@ function buildCommands() {
     new SlashCommandBuilder()
       .setName('game')
       .setDescription('League game and standings commands')
-      .addSubcommand(sc => sc.setName('add').setDescription('Add scheduled game').addStringOption(o => o.setName('league').setDescription('League name').setRequired(true).setAutocomplete(true)).addRoleOption(o => o.setName('home').setDescription('Home team role').setRequired(true)).addRoleOption(o => o.setName('away').setDescription('Away team role').setRequired(true)).addStringOption(o => o.setName('date').setDescription('Date/time').setRequired(false)).addStringOption(o => o.setName('week').setDescription('Week label').setRequired(false)))
       .addSubcommand(sc => sc.setName('report').setDescription('Report completed game').addStringOption(o => o.setName('game_id').setDescription('Game ID').setRequired(true).setAutocomplete(true)).addIntegerOption(o => o.setName('home_score').setDescription('Home score').setRequired(true)).addIntegerOption(o => o.setName('away_score').setDescription('Away score').setRequired(true)).addBooleanOption(o => o.setName('overtime_loss').setDescription('Was the loss in overtime? Only counts if this league has OTL enabled.').setRequired(false)))
       .addSubcommand(sc => sc.setName('reset').setDescription('Staff: reset a reported game').addStringOption(o => o.setName('game_id').setDescription('Game ID').setRequired(true).setAutocomplete(true)).addStringOption(o => o.setName('reason').setDescription('Reason').setRequired(false)))
-      .addSubcommand(sc => sc.setName('schedule').setDescription('Show schedule').addStringOption(o => o.setName('league').setDescription('League name').setRequired(false).setAutocomplete(true)))
       .addSubcommand(sc => sc.setName('standings').setDescription('Show standings').addStringOption(o => o.setName('league').setDescription('League name').setRequired(false).setAutocomplete(true)))
-      .addSubcommand(sc => sc.setName('adjuststandings').setDescription('Staff: adjust standings').addStringOption(o => o.setName('league').setDescription('League name').setRequired(true).setAutocomplete(true)).addRoleOption(o => o.setName('team').setDescription('Team role').setRequired(true)).addIntegerOption(o => o.setName('wins').setDescription('Wins').setRequired(true)).addIntegerOption(o => o.setName('losses').setDescription('Losses').setRequired(true)).addIntegerOption(o => o.setName('ties').setDescription('Ties (if this league allows them)').setRequired(false)))
+      .addSubcommand(sc => sc.setName('adjuststandings').setDescription('Staff: adjust standings').addStringOption(o => o.setName('league').setDescription('League name').setRequired(true).setAutocomplete(true)).addRoleOption(o => o.setName('team').setDescription('Team role').setRequired(true)).addIntegerOption(o => o.setName('wins').setDescription('Wins').setRequired(true)).addIntegerOption(o => o.setName('losses').setDescription('Losses').setRequired(true)).addIntegerOption(o => o.setName('ties').setDescription('Ties (if this league allows them)').setRequired(false)).addIntegerOption(o => o.setName('otl').setDescription('Overtime/shootout losses (if this league uses OTL)').setRequired(false)).addIntegerOption(o => o.setName('points_for').setDescription('Points/goals for').setRequired(false)).addIntegerOption(o => o.setName('points_against').setDescription('Points/goals against').setRequired(false)))
       .addSubcommand(sc => sc.setName('cleanupduplicates').setDescription('Staff: find and remove duplicate game records for the same round matchup').addStringOption(o => o.setName('league').setDescription('League name').setRequired(true).setAutocomplete(true)))
       .addSubcommand(sc => sc.setName('wipeallgames').setDescription('Staff: archive ALL current games + delete threads (history/standings untouched)').addStringOption(o => o.setName('league').setDescription('League name').setRequired(true).setAutocomplete(true)))
       .addSubcommand(sc => sc.setName('retrythreads').setDescription('Staff: recreate missing threads for the current round, without advancing').addStringOption(o => o.setName('league').setDescription('League name').setRequired(true).setAutocomplete(true))),
@@ -8438,31 +8453,6 @@ async function resolveAwardWinnerUserId(guild, winnerText) {
   return partial?.id || null;
 }
 
-function buildScheduleEmbed(league, rows) {
-  const NL = String.fromCharCode(10);
-
-  const embed = new EmbedBuilder()
-    .setTitle(`${league?.league_name || 'League'} • Schedule`)
-    .setColor(0x5865F2)
-    .setFooter({ text: 'GG Sports • Schedule' })
-    .setTimestamp();
-
-  if (!rows.length) {
-    embed.setDescription('No games have been scheduled yet.');
-    return embed;
-  }
-
-  const lines = rows.map(row => {
-    const score = row.status === 'final' ? ` • Final: ${row.away_score}-${row.home_score}` : '';
-    const date = row.scheduled_for ? ` • ${row.scheduled_for}` : '';
-    const week = row.week_label ? ` • ${row.week_label}` : '';
-    return `**${shortGameId(row.id)}** — ${row.away_team_name} @ ${row.home_team_name}${week}${date} • ${row.status}${score}`;
-  });
-
-  embed.setDescription(lines.join(NL));
-  return embed;
-}
-
 async function buildStandingsEmbed(league, rows) {
   const NL = String.fromCharCode(10);
   const customSettings = league ? await ensureLeagueCustomSettings(league).catch(() => ({})) : {};
@@ -9391,6 +9381,63 @@ async function selectPlayoffTeamsForLeague(guildId, league) {
   return withOverallConference;
 }
 
+// 7J-STANDINGSADJUST: per Hxxdie (live non-Madden season) — staff had no
+// working way to correct standings: /game adjuststandings was registered
+// but its handler had been removed in an earlier dead-code sweep (so it
+// silently did nothing), and it never covered OTL or points for/against
+// anyway. This is the one shared core for both entry points — the staff
+// "Adjust Standings" button on the Standings board and the repaired slash
+// command. Sets absolute values (anything left undefined keeps its current
+// value), recomputes standings_points from the league's own point system,
+// and logs the before/after to the league staff channel. Non-Madden only:
+// Madden standings are rebuilt from EA-synced games on every sync and
+// would overwrite a manual edit anyway.
+async function applyManualStandingsAdjustment(guild, league, teamRoleId, teamName, values, userId) {
+  const customSettings = await ensureLeagueCustomSettings(league).catch(() => ({}));
+  const existingResult = await pool.query(
+    `SELECT * FROM league_standings WHERE guild_id = $1 AND league_id = $2 AND team_role_id = $3 LIMIT 1`,
+    [guild.id, league.league_id, teamRoleId]
+  );
+  const before = existingResult.rows[0] || { wins: 0, losses: 0, ties: 0, otl: 0, points_for: 0, points_against: 0 };
+  const pick = (key) => (values[key] === undefined || values[key] === null ? Number(before[key] || 0) : Math.max(0, Number(values[key])));
+  const after = {
+    wins: pick('wins'),
+    losses: pick('losses'),
+    ties: pick('ties'),
+    otl: pick('otl'),
+    points_for: pick('points_for'),
+    points_against: pick('points_against'),
+  };
+  const standingsPoints = calculateStandingsPointsForLeague(league, after.wins, after.losses, after.ties, customSettings, after.otl);
+  const { conference, division } = await getTeamConferenceDivisionForLeague(guild.id, league.league_id, teamName, league).catch(() => ({ conference: null, division: null }));
+
+  await pool.query(
+    `INSERT INTO league_standings (guild_id, league_id, team_role_id, team_name, wins, losses, ties, otl, points_for, points_against, standings_points, conference, division)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+     ON CONFLICT (guild_id, league_id, team_role_id)
+     DO UPDATE SET team_name = EXCLUDED.team_name, wins = EXCLUDED.wins, losses = EXCLUDED.losses, ties = EXCLUDED.ties, otl = EXCLUDED.otl,
+                   points_for = EXCLUDED.points_for, points_against = EXCLUDED.points_against, standings_points = EXCLUDED.standings_points,
+                   conference = COALESCE(league_standings.conference, EXCLUDED.conference), division = COALESCE(league_standings.division, EXCLUDED.division),
+                   updated_at = NOW()`,
+    [guild.id, league.league_id, teamRoleId, teamName, after.wins, after.losses, after.ties, after.otl, after.points_for, after.points_against, standingsPoints, conference, division]
+  );
+
+  const fmt = (r) => `${r.wins}-${r.losses}-${r.ties}-${r.otl} (W-L-T-OTL), PF ${r.points_for} / PA ${r.points_against}`;
+  await logLeagueSettingChange(league, userId, `Standings adjusted — ${teamName}`, fmt({ ...before, ties: Number(before.ties || 0), otl: Number(before.otl || 0) }), fmt(after)).catch(() => null);
+  await updateStandingsPanel(guild, league).catch(() => null);
+  if (typeof computeAndPostLeaguePowerRankings === 'function') {
+    await computeAndPostLeaguePowerRankings(guild, league).catch(() => null);
+  }
+  return { before, after, standingsPoints, customSettings };
+}
+
+function buildStandingsPanelComponents(league) {
+  if (!league?.league_id || getLeagueSportKey(league) === 'madden') return [];
+  return [new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('standingsadj_start:' + league.league_id).setLabel('Adjust Standings (Staff)').setEmoji('🛠️').setStyle(ButtonStyle.Secondary),
+  )];
+}
+
 async function updateStandingsPanel(guild, league) {
   if (!guild || !league?.league_id) return;
   const rows = await getStandingsRows(guild.id, league.league_id);
@@ -9408,7 +9455,7 @@ async function updateStandingsPanel(guild, league) {
     files.push(new AttachmentBuilder(logoPng, { name: 'standings-logos.png' }));
     embed.setImage('attachment://standings-logos.png');
   }
-  await updatePanel(guild, league, 'standings', embed, [], files);
+  await updatePanel(guild, league, 'standings', embed, buildStandingsPanelComponents(league), files);
 }
 
 // 7J-135GENERICNEWS: Power Rankings for non-Madden leagues — Madden's
@@ -12843,6 +12890,9 @@ client.once(Events.ClientReady, async () => {
     startPremiumGraceNoticeLoop(client);
     startPremiumPurgeLoop(client);
     console.log('Premium trial/grace/purge scheduler loops started.');
+    // 7J-PARLAYVOIDLEG: non-blocking, idempotent repair of parlays stuck
+    // on refunded/removed lines from before the fix.
+    repairParlaysStuckOnRefundedLines().catch(err => console.error('[7J-PARLAYVOIDLEG] Boot repair failed:', err?.message || err));
 
     const application = await client.application?.fetch().catch(() => null);
     if (application?.owner?.id && !botOwnerUserId) botOwnerUserId = application.owner.id;
@@ -13877,6 +13927,59 @@ async function buildMaddenSchemaDiagnosticsEmbed7J10BYDB(guildId, league) {
 // DM Onboarding — new members joining a server, and server owners when the
 // bot is first added to a new server.
 // ---------------------------------------------------------------------------
+
+// 7J-FLEXLEAGUECHAT: leagues whose League Chat channel this member can
+// flex into — the league must have a chat channel configured (and the bot
+// must be able to reach it), and the member must hold that league's League
+// Role or one of its team roles.
+async function getAvatarFlexLeagueTargets(guild, member) {
+  if (!guild || !member) return [];
+  const leagues = await getActiveLeaguesForGuild(guild.id);
+  const targets = [];
+  for (const row of leagues) {
+    const league = await getLeagueById(row.league_id).catch(() => null);
+    if (!league?.league_chat_channel_id) continue;
+    let belongs = Boolean(league.league_role_id && member.roles.cache.has(league.league_role_id));
+    if (!belongs) {
+      const teams = await getLeagueTeamRoles(league.league_id).catch(() => []);
+      belongs = teams.some(t => member.roles.cache.has(t.role_id));
+    }
+    if (!belongs) continue;
+    const channel = await guild.channels.fetch(league.league_chat_channel_id).catch(() => null);
+    if (!channel?.isTextBased?.()) continue;
+    targets.push({ league_id: league.league_id, league_name: league.league_name, channel });
+  }
+  return targets;
+}
+
+async function postAvatarFlexToChannel(interaction, channel, { alreadyAcknowledged = false } = {}) {
+  const { profile, equipped } = await getAvatarProfileWithEquipment(interaction.user.id);
+  const attachment = await buildAvatarProfileAttachment(profile, equipped, { showcase: true });
+  const embed = new EmbedBuilder()
+    .setTitle(`🎉 ${interaction.user.username} is flexing`)
+    .setColor(0xFEE75C)
+    .setImage('attachment://avatar.png')
+    .setFooter({ text: 'GG Sports • Showcase' })
+    .setTimestamp();
+  const respond = async (content) => {
+    if (alreadyAcknowledged) return interaction.editReply({ content, components: [] }).catch(() => null);
+    return interaction.reply({ content, flags: MessageFlags.Ephemeral }).catch(() => null);
+  };
+  // Posting into the channel the button lives in keeps the original
+  // behaviour (public reply on the interaction itself).
+  if (!alreadyAcknowledged && channel?.id === interaction.channel?.id) {
+    await interaction.reply({ embeds: [embed], files: [attachment] }).catch(async (error) => {
+      console.error('[Avatar] Showcase reply failed (likely missing channel send permission):', error?.message || error);
+      await interaction.followUp({ content: 'Could not post the showcase publicly — I may be missing permission to post in this channel.', flags: MessageFlags.Ephemeral }).catch(() => null);
+    });
+    return;
+  }
+  const sent = await channel?.send({ content: `<@${interaction.user.id}>`, embeds: [embed], files: [attachment], allowedMentions: { users: [] } }).catch((error) => {
+    console.error('[Avatar] Flex to league chat failed:', error?.message || error);
+    return null;
+  });
+  await respond(sent ? `📸 Flex posted in <#${channel.id}>.` : `Couldn't post in <#${channel?.id}> — I may be missing permission there.`);
+}
 
 async function getActiveLeaguesForGuild(guildId) {
   const result = await pool.query(
@@ -14936,19 +15039,36 @@ if (interaction.commandName === 'avatar') {
     // into a full-detail hero shot on demand, posted publicly. Kept separate from the
     // always-on locker/shop render so those stay cheap; this is the intentionally
     // heavier, celebratory one.
+    // 7J-FLEXLEAGUECHAT: per Hxxdie — Flex now posts to the League Chat
+    // channel instead of wherever the button was clicked (the Avatar
+    // channel, where nobody's chatting). Avatars are server-wide but League
+    // Chat is per-league, so: one eligible league -> post straight there;
+    // several -> ask which; none configured -> old behaviour (this channel).
     if (interaction.isButton() && interaction.customId === 'avatarlocker_flex') {
-      const { profile, equipped } = await getAvatarProfileWithEquipment(interaction.user.id);
-      const attachment = await buildAvatarProfileAttachment(profile, equipped, { showcase: true });
-      const embed = new EmbedBuilder()
-        .setTitle(`🎉 ${interaction.user.username} is flexing`)
-        .setColor(0xFEE75C)
-        .setImage('attachment://avatar.png')
-        .setFooter({ text: 'GG Sports • Showcase' })
-        .setTimestamp();
-      await interaction.reply({ embeds: [embed], files: [attachment] }).catch(async (error) => {
-        console.error('[Avatar] Showcase reply failed (likely missing channel send permission):', error?.message || error);
-        await interaction.followUp({ content: 'Could not post the showcase publicly — I may be missing permission to post in this channel.', flags: MessageFlags.Ephemeral }).catch(() => null);
-      });
+      if (!interaction.guild) { await postAvatarFlexToChannel(interaction, interaction.channel); return; }
+      const flexLeagues = await getAvatarFlexLeagueTargets(interaction.guild, interaction.member);
+      if (flexLeagues.length === 1) {
+        await postAvatarFlexToChannel(interaction, flexLeagues[0].channel);
+        return;
+      }
+      if (flexLeagues.length > 1) {
+        const menu = new StringSelectMenuBuilder()
+          .setCustomId('avatarlocker_flex_league')
+          .setPlaceholder('Which league chat should see this?')
+          .addOptions(flexLeagues.slice(0, 25).map(l => ({ label: l.league_name.slice(0, 100), value: l.league_id })));
+        await interaction.reply({ content: '📸 Where do you want to flex?', components: [new ActionRowBuilder().addComponents(menu)], flags: MessageFlags.Ephemeral });
+        return;
+      }
+      await postAvatarFlexToChannel(interaction, interaction.channel);
+      return;
+    }
+
+    if (interaction.isStringSelectMenu() && interaction.customId === 'avatarlocker_flex_league') {
+      const flexLeagues = await getAvatarFlexLeagueTargets(interaction.guild, interaction.member);
+      const target = flexLeagues.find(l => l.league_id === interaction.values[0]);
+      if (!target) { await interaction.update({ content: 'That league chat is no longer available.', components: [] }); return; }
+      await interaction.deferUpdate();
+      await postAvatarFlexToChannel(interaction, target.channel, { alreadyAcknowledged: true });
       return;
     }
 
@@ -20861,6 +20981,100 @@ if (interaction.commandName === 'avatar') {
     // person at once. This is meant to start a conversation, not be a
     // starting gun — made that explicit rather than pointing straight at
     // the Add Game button.
+    // 7J-STANDINGSADJUST: staff button on the Standings board → pick a
+    // team → modal prefilled with that team's current numbers.
+    if (interaction.isButton() && interaction.customId.startsWith('standingsadj_start:')) {
+      const leagueId = interaction.customId.split(':')[1];
+      const league = await getLeagueById(leagueId);
+      if (!league) { await interaction.reply({ content: 'League not found.', ephemeral: true }); return; }
+      if (!(await userCanUseLeagueSetup(interaction, league))) {
+        await interaction.reply({ content: 'Only league staff can adjust standings.', ephemeral: true });
+        return;
+      }
+      const teams = await getLeagueTeamRoles(league.league_id);
+      if (!teams.length) { await interaction.reply({ content: 'This league has no team roles registered yet.', ephemeral: true }); return; }
+      const rows = [];
+      for (let i = 0; i < teams.length && rows.length < 5; i += 25) {
+        const chunk = teams.slice(i, i + 25);
+        rows.push(new ActionRowBuilder().addComponents(
+          new StringSelectMenuBuilder()
+            .setCustomId(`standingsadj_team:${league.league_id}:${rows.length}`)
+            .setPlaceholder(teams.length > 25 ? `Teams ${i + 1}-${i + chunk.length}` : 'Choose a team to adjust')
+            .addOptions(chunk.map(t => ({ label: String(t.role_name).slice(0, 100), value: t.role_id })))
+        ));
+      }
+      await interaction.reply({ content: `🛠️ **Adjust Standings — ${league.league_name}**\nPick the team to correct. You'll get its current numbers to edit.`, components: rows, ephemeral: true });
+      return;
+    }
+
+    if (interaction.isStringSelectMenu() && interaction.customId.startsWith('standingsadj_team:')) {
+      const leagueId = interaction.customId.split(':')[1];
+      const teamRoleId = interaction.values[0];
+      const league = await getLeagueById(leagueId);
+      if (!league || !(await userCanUseLeagueSetup(interaction, league))) {
+        await interaction.reply({ content: 'Only league staff can adjust standings.', ephemeral: true });
+        return;
+      }
+      const current = (await pool.query(
+        `SELECT * FROM league_standings WHERE guild_id = $1 AND league_id = $2 AND team_role_id = $3 LIMIT 1`,
+        [interaction.guild.id, leagueId, teamRoleId]
+      ).catch(() => ({ rows: [] }))).rows[0] || {};
+      const customSettings = await ensureLeagueCustomSettings(league).catch(() => ({}));
+      const teamRole = (await getLeagueTeamRoles(leagueId)).find(t => t.role_id === teamRoleId);
+      const field = (id, label, value) => new ActionRowBuilder().addComponents(
+        new TextInputBuilder().setCustomId(id).setLabel(label).setStyle(TextInputStyle.Short).setRequired(false).setValue(String(value ?? 0)).setMaxLength(15)
+      );
+      const modal = new ModalBuilder()
+        .setCustomId(`standingsadj_modal:${leagueId}:${teamRoleId}`)
+        .setTitle(`Adjust: ${String(teamRole?.role_name || current.team_name || 'Team').slice(0, 37)}`)
+        .addComponents(
+          field('wins', 'Wins', current.wins),
+          field('losses', 'Losses (regulation)', current.losses),
+          field('ties', customSettings.ties_allowed ? 'Ties' : 'Ties (ties are OFF in this league)', current.ties),
+          field('otl', customSettings.otl_allowed ? 'OT/SO Losses' : 'OT Losses (OTL is OFF in this league)', current.otl),
+          field('pfpa', 'Points For / Against (e.g. 34/28)', `${current.points_for ?? 0}/${current.points_against ?? 0}`),
+        );
+      await interaction.showModal(modal);
+      return;
+    }
+
+    if (interaction.isModalSubmit() && interaction.customId.startsWith('standingsadj_modal:')) {
+      const [, leagueId, teamRoleId] = interaction.customId.split(':');
+      const league = await getLeagueById(leagueId);
+      if (!league || !(await userCanUseLeagueSetup(interaction, league))) {
+        await interaction.reply({ content: 'Only league staff can adjust standings.', ephemeral: true });
+        return;
+      }
+      const parseField = (id) => {
+        const raw = (interaction.fields.getTextInputValue(id) || '').trim();
+        if (raw === '') return undefined;
+        return /^\d+$/.test(raw) ? Number(raw) : NaN;
+      };
+      const values = { wins: parseField('wins'), losses: parseField('losses'), ties: parseField('ties'), otl: parseField('otl') };
+      const pfpaRaw = (interaction.fields.getTextInputValue('pfpa') || '').trim();
+      if (pfpaRaw) {
+        const match = pfpaRaw.match(/^(\d+)\s*[\/\-,\s]\s*(\d+)$/);
+        if (!match) { await interaction.reply({ content: 'Points For / Against should look like `34/28`.', ephemeral: true }); return; }
+        values.points_for = Number(match[1]);
+        values.points_against = Number(match[2]);
+      }
+      if (Object.values(values).some(v => Number.isNaN(v))) {
+        await interaction.reply({ content: 'Every field needs to be a whole number of 0 or more (or left blank to keep the current value).', ephemeral: true });
+        return;
+      }
+      await interaction.deferReply({ ephemeral: true });
+      const teamRole = (await getLeagueTeamRoles(leagueId)).find(t => t.role_id === teamRoleId);
+      const teamName = teamRole?.role_name || interaction.guild.roles.cache.get(teamRoleId)?.name || 'Team';
+      const { after, standingsPoints, customSettings } = await applyManualStandingsAdjustment(interaction.guild, league, teamRoleId, teamName, values, interaction.user.id);
+      const notes = [];
+      if (after.ties && !customSettings.ties_allowed) notes.push('Ties are turned off for this league, so the Ties column is hidden on the board (the number is still saved).');
+      if (after.otl && !customSettings.otl_allowed) notes.push('OTL is turned off for this league, so OT losses are hidden and earn no points (the number is still saved).');
+      await interaction.editReply({
+        content: `✅ **${teamName}** is now **${after.wins}-${after.losses}-${after.ties}-${after.otl}** (W-L-T-OTL), PF ${after.points_for} / PA ${after.points_against}, **${standingsPoints}** standings pts. The Standings board was refreshed and the change was logged to the staff channel.` + (notes.length ? '\n' + notes.join('\n') : ''),
+      });
+      return;
+    }
+
     if (interaction.isButton() && interaction.customId.startsWith('gamecenter_panel_whogotnext:')) {
       const leagueId = interaction.customId.split(':')[1];
       const league = await getLeagueById(leagueId);
@@ -22817,6 +23031,45 @@ if (interaction.commandName === 'avatar') {
       if (!league) { await interaction.reply({ content: 'League not found.', ephemeral: true }); return; }
       const playerName = interaction.values[0];
       await interaction.deferReply({ ephemeral: true });
+      if (getLeagueSportKey(league) !== 'madden') {
+        const shortKey = String(playerName).startsWith('pk:') ? String(playerName).slice(3) : null;
+        let entry = shortKey ? await findGenericTradeBlockEntryByShortKey(interaction.guild.id, league.league_id, shortKey) : null;
+        if (!entry && !shortKey) {
+          // Board messages posted before this fix still carry plain names.
+          const byName = await pool.query(
+            `SELECT * FROM madden_trade_block_entries WHERE guild_id = $1 AND league_id = $2 AND is_active = TRUE AND LOWER(player_name) = LOWER($3) ORDER BY updated_at DESC LIMIT 1`,
+            [interaction.guild.id, String(league.league_id), playerName]
+          ).catch(() => ({ rows: [] }));
+          entry = byName.rows[0] || null;
+        }
+        if (!entry) {
+          await interaction.editReply({ content: 'That listing is no longer on the trade block.' });
+          return;
+        }
+        const { team, owner } = await resolveTradeBlockEntryTeam(interaction.guild, league, entry);
+        const listedTs = entry.updated_at ? Math.floor(new Date(entry.updated_at).getTime() / 1000) : null;
+        const embed = new EmbedBuilder()
+          .setTitle(`🔄 ${entry.player_name}`)
+          .setColor(0xFEE75C)
+          .addFields(
+            { name: 'Team', value: team ? `<@&${team.role_id}>` : String(entry.team_name || 'Unknown'), inline: true },
+            { name: 'Owner', value: owner ? `<@${owner.id}>` : 'No owner (CPU)', inline: true },
+            { name: 'Position • OVR', value: `${entry.position || '—'} • ${entry.overall ?? '—'}`, inline: true },
+          )
+          .setFooter({ text: `GG Sports • Trade Block • ${league.league_name}` })
+          .setTimestamp();
+        if (entry.seeking) embed.addFields({ name: 'Seeking', value: String(entry.seeking).slice(0, 1024) });
+        if (entry.notes) embed.addFields({ name: 'Notes', value: String(entry.notes).slice(0, 1024) });
+        if (listedTs) embed.addFields({ name: 'Listed', value: `<t:${listedTs}:R>`, inline: true });
+        const negotiateButton = new ButtonBuilder()
+          .setCustomId(`madtb_neg:${league.league_id}:${tradeBlockEntryShortKey(entry.player_key)}`)
+          .setLabel('Start Negotiation')
+          .setEmoji('🤝')
+          .setStyle(ButtonStyle.Success)
+          .setDisabled(Boolean(owner && owner.id === interaction.user.id));
+        await interaction.editReply({ embeds: [embed], components: [new ActionRowBuilder().addComponents(negotiateButton)] });
+        return;
+      }
       let player = await findMaddenImportedPlayer(interaction.guild.id, league.league_id, playerName, null)
         || await findMaddenPlayerFromWeeklyStats(interaction.guild.id, league.league_id, playerName, null);
       if (!player) {
@@ -22830,6 +23083,48 @@ if (interaction.commandName === 'avatar') {
         embeds: [buildMaddenPlayerProfileEmbed(league, player, statRows, ranks, valueRankContext)],
         components: buildMaddenPlayerProfileActionRow(league.league_id, player.player_name || playerName),
       });
+      return;
+    }
+
+    // 7J-GENERICBLOCKNEGOTIATE: Start Negotiation from a non-Madden trade
+    // block listing — same rules as Offer a Trade (CPU-trade setting, no
+    // self-trades), same private negotiation thread.
+    if (interaction.isButton() && interaction.customId.startsWith('madtb_neg:')) {
+      const [, leagueId, shortKey] = interaction.customId.split(':');
+      const league = await getLeagueById(leagueId);
+      if (!league) { await interaction.reply({ content: 'League not found.', ephemeral: true }); return; }
+      await interaction.deferReply({ ephemeral: true });
+      const entry = await findGenericTradeBlockEntryByShortKey(interaction.guild.id, league.league_id, shortKey);
+      if (!entry) { await interaction.editReply({ content: 'That listing is no longer on the trade block.' }); return; }
+      const senderMember = await interaction.guild.members.fetch(interaction.user.id).catch(() => null);
+      const senderTeam = senderMember ? await getMemberTeamForLeague(senderMember, league) : null;
+      if (!senderTeam) { await interaction.editReply({ content: 'You need to own a team in this league to start a negotiation.' }); return; }
+      const { team, owner } = await resolveTradeBlockEntryTeam(interaction.guild, league, entry);
+      if (!team) { await interaction.editReply({ content: `Couldn't match **${entry.team_name}** to a registered team in this league anymore.` }); return; }
+      if (team.role_id === senderTeam.roleId) { await interaction.editReply({ content: "That's your own player — you can't negotiate with your own team." }); return; }
+      if (!owner) {
+        const customSettings = await ensureLeagueCustomSettings(league).catch(() => ({}));
+        if (customSettings.cpu_trades_allowed === false) {
+          await interaction.editReply({ content: `**${team.role_name}** has no owner, and this league doesn't allow trades with CPU-controlled teams (League Customization → Trades).` });
+          return;
+        }
+        pendingOfferTargets.set(interaction.user.id, { targetTeamName: team.role_name, targetTeamRoleId: team.role_id, leagueId: league.league_id, leagueName: league.league_name, createdAt: Date.now() });
+        await interaction.editReply({ content: `**${team.role_name}** has no owner, and this league allows CPU trades. Upload your trade proposal screenshot as your next message in <#${league.offer_a_trade_channel_id}> and it'll go straight to committee.` });
+        return;
+      }
+      const negotiationResult = await createGenericTradeNegotiationThread(interaction.guild, league, {
+        senderUserId: interaction.user.id,
+        senderTeamName: senderTeam.name,
+        senderTeamRoleId: senderTeam.roleId,
+        targetUserId: owner.id,
+        targetTeamName: team.role_name,
+        targetTeamRoleId: team.role_id,
+      });
+      if (!negotiationResult.ok) { await interaction.editReply({ content: negotiationResult.message }); return; }
+      const contextLines = [`📋 Started from the Trade Block: **${entry.player_name}** (${entry.position || 'POS'} • ${entry.overall ?? '—'} OVR), listed by **${team.role_name}**.`];
+      if (entry.seeking) contextLines.push(`Seeking: ${String(entry.seeking).slice(0, 500)}`);
+      await negotiationResult.thread.send({ content: contextLines.join('\n'), allowedMentions: { parse: [] } }).catch(() => null);
+      await interaction.editReply({ content: `Negotiation thread opened: ${negotiationResult.thread.toString()}` });
       return;
     }
 
@@ -27549,17 +27844,63 @@ if (gameSubcommand === 'report') {
         }
 
         const result = await reportLeagueGameCore(interaction, gameResult.rows[0], homeScore, awayScore, overtimeLoss);
-        await interaction.reply({ content: result.message, ephemeral: !result.ok });
+        // 7J-GAMEREPORTDOUBLEREPLY: was interaction.reply() after deferReply()
+        // above, which throws — same bug class as 7J-GAMESTARTEDDOUBLEDEFER.
+        await interaction.editReply({ content: result.message });
         return;
       }
 
-      const gameCommandMap = {
-        add: 'addgame',
-        schedule: 'schedule',
-        standings: 'standings',
-        adjuststandings: 'adjuststandings',
-      };
-      interaction.commandName = gameCommandMap[gameSubcommand] || interaction.commandName;
+      // 7J-GAMECMDREPAIR: these subcommands used to be remapped to old
+      // top-level command names ('standings', 'adjuststandings', 'addgame',
+      // 'schedule') whose handlers were deleted in an earlier dead-code sweep,
+      // so they silently did nothing. standings + adjuststandings are now
+      // handled here directly; add + schedule were removed from the command
+      // definition entirely (Game Center's Add Game button is the real path,
+      // and it enforces the open-schedule rules a bare command would bypass).
+      if (gameSubcommand === 'standings') {
+        await interaction.deferReply({ ephemeral: true });
+        const leagueName = interaction.options.getString('league');
+        const standingsLeague = leagueName ? await getLeagueByName(interaction.guild.id, leagueName) : await getDefaultLeague(interaction.guild.id);
+        if (!standingsLeague) { await interaction.editReply({ content: 'Could not find that league.' }); return; }
+        const rows = await getStandingsRows(interaction.guild.id, standingsLeague.league_id);
+        await interaction.editReply({ embeds: [await buildStandingsEmbed(standingsLeague, rows)] });
+        return;
+      }
+
+      if (gameSubcommand === 'adjuststandings') {
+        const adjustLeague = await getLeagueByName(interaction.guild.id, interaction.options.getString('league'));
+        if (!adjustLeague) { await interaction.reply({ content: 'Could not find that league.', ephemeral: true }); return; }
+        if (!(await userCanUseLeagueSetup(interaction, adjustLeague))) {
+          await interaction.reply({ content: 'Only league staff can adjust standings.', ephemeral: true });
+          return;
+        }
+        if (getLeagueSportKey(adjustLeague) === 'madden') {
+          await interaction.reply({ content: 'Madden standings are rebuilt from the EA sync, so manual adjustments would be overwritten on the next sync.', ephemeral: true });
+          return;
+        }
+        const teamRole = interaction.options.getRole('team');
+        const leagueTeams = await getLeagueTeamRoles(adjustLeague.league_id);
+        if (!leagueTeams.some(t => t.role_id === teamRole.id)) {
+          await interaction.reply({ content: `**${teamRole.name}** isn't a registered team in ${adjustLeague.league_name}.`, ephemeral: true });
+          return;
+        }
+        const values = {
+          wins: interaction.options.getInteger('wins'),
+          losses: interaction.options.getInteger('losses'),
+          ties: interaction.options.getInteger('ties'),
+          otl: interaction.options.getInteger('otl'),
+          points_for: interaction.options.getInteger('points_for'),
+          points_against: interaction.options.getInteger('points_against'),
+        };
+        if (Object.values(values).some(v => v !== null && v < 0)) {
+          await interaction.reply({ content: 'Values can\'t be negative.', ephemeral: true });
+          return;
+        }
+        await interaction.deferReply({ ephemeral: true });
+        const { after, standingsPoints } = await applyManualStandingsAdjustment(interaction.guild, adjustLeague, teamRole.id, teamRole.name, values, interaction.user.id);
+        await interaction.editReply({ content: `✅ **${teamRole.name}** is now **${after.wins}-${after.losses}-${after.ties}-${after.otl}** (W-L-T-OTL), PF ${after.points_for} / PA ${after.points_against}, **${standingsPoints}** standings pts.` });
+        return;
+      }
     }
 
     if (interaction.commandName === 'profile') {
@@ -33534,6 +33875,84 @@ const SPORTSBOOK_PROP_STAT_TYPES = {
   interceptions: { label: 'Interceptions (Defense)', statType: 'defense', field: 'defInts' },
 };
 
+// 7J-PARLAYVOIDLEG: per Hxxdie (live non-Madden season) — when a game was
+// deleted (or its line otherwise refunded), straight bets were refunded but
+// any parlay leg on that game stayed 'open' forever, so the parlay could
+// never settle and the stake sat in limbo. Now every refund path voids those
+// legs and re-resolves each affected parlay:
+//   - any other leg already lost  -> parlay stays lost (nothing to do)
+//   - every remaining leg is void -> stake refunded
+//   - every remaining leg won     -> paid out at the repriced (non-void) odds
+//   - otherwise                   -> stays open, potential payout repriced
+async function resolveParlayAfterLegVoid(guildId, parlay, issuedByUserId = null, reason = 'Parlay leg voided') {
+  const legsResult = await pool.query(`SELECT * FROM sportsbook_parlay_legs WHERE parlay_id = $1`, [parlay.id]);
+  const legs = legsResult.rows || [];
+  if (legs.some(leg => leg.status === 'lost')) {
+    await pool.query(`UPDATE sportsbook_parlays SET status = 'lost', settled_at = NOW() WHERE id = $1 AND status = 'open'`, [parlay.id]);
+    return { outcome: 'lost' };
+  }
+  const liveLegs = legs.filter(leg => leg.status !== 'void');
+  if (!liveLegs.length) {
+    const claimed = await pool.query(`UPDATE sportsbook_parlays SET status = 'refunded', settled_at = NOW() WHERE id = $1 AND status = 'open' RETURNING id`, [parlay.id]);
+    if (claimed.rows.length) {
+      await addCurrency(guildId, parlay.user_id, Number(parlay.amount), 'sportsbook_refund', reason + ' — every parlay leg voided', issuedByUserId);
+    }
+    return { outcome: 'refunded', amount: Number(parlay.amount) };
+  }
+  const repriced = calculateParlayPayout(parlay.amount, liveLegs.map(leg => leg.odds)).payout;
+  if (liveLegs.every(leg => leg.status === 'won')) {
+    const { payout, feeAmount } = computeSportsbookNetPayout(repriced, parlay.amount);
+    const claimed = await pool.query(`UPDATE sportsbook_parlays SET status = 'won', settled_at = NOW(), potential_payout = $2 WHERE id = $1 AND status = 'open' RETURNING id`, [parlay.id, payout]);
+    if (claimed.rows.length) {
+      await addCurrency(guildId, parlay.user_id, payout, 'sportsbook_parlay_win', 'Won parlay (voided leg removed)' + (feeAmount ? ` (booking fee ${feeAmount} burned)` : ''), issuedByUserId);
+      await incrementRecognitionStat(guildId, parlay.user_id, 'sportsbook_wins', 1).catch(() => null);
+      await incrementRecognitionStat(guildId, parlay.user_id, 'sportsbook_profit', payout - Number(parlay.amount)).catch(() => null);
+    }
+    return { outcome: 'won', amount: payout };
+  }
+  await pool.query(`UPDATE sportsbook_parlays SET potential_payout = $2 WHERE id = $1 AND status = 'open'`, [parlay.id, repriced]);
+  return { outcome: 'open' };
+}
+
+async function voidParlayLegsForSportsbookGame(guildId, sportsbookGameId, issuedByUserId = null, reason = 'Parlay leg voided') {
+  const voided = await pool.query(
+    `UPDATE sportsbook_parlay_legs SET status = 'void' WHERE sportsbook_game_id = $1 AND status = 'open' RETURNING parlay_id`,
+    [sportsbookGameId]
+  ).catch(() => ({ rows: [] }));
+  const parlayIds = [...new Set((voided.rows || []).map(r => r.parlay_id))];
+  const results = [];
+  for (const parlayId of parlayIds) {
+    const parlayResult = await pool.query(`SELECT * FROM sportsbook_parlays WHERE id = $1 AND guild_id = $2 AND status = 'open'`, [parlayId, guildId]).catch(() => ({ rows: [] }));
+    const parlay = parlayResult.rows[0];
+    if (!parlay) continue;
+    results.push(await resolveParlayAfterLegVoid(guildId, parlay, issuedByUserId, reason).catch(err => {
+      console.error('[7J-PARLAYVOIDLEG] Failed to resolve parlay', parlayId, err?.message || err);
+      return { outcome: 'error' };
+    }));
+  }
+  return { parlaysAffected: parlayIds.length, results };
+}
+
+// 7J-PARLAYVOIDLEG: one-time-per-boot (idempotent) repair for parlays that
+// were already stuck before this fix — any still-open leg pointing at a line
+// that's already refunded (or whose line row is gone entirely) gets voided.
+async function repairParlaysStuckOnRefundedLines() {
+  const stuck = await pool.query(
+    `SELECT DISTINCT l.sportsbook_game_id, p.guild_id
+     FROM sportsbook_parlay_legs l
+     JOIN sportsbook_parlays p ON p.id = l.parlay_id
+     LEFT JOIN sportsbook_games g ON g.id = l.sportsbook_game_id
+     WHERE l.status = 'open' AND p.status = 'open' AND (g.id IS NULL OR g.status = 'refunded')`
+  ).catch(() => ({ rows: [] }));
+  let repaired = 0;
+  for (const row of stuck.rows || []) {
+    if (!row.sportsbook_game_id) continue;
+    const result = await voidParlayLegsForSportsbookGame(row.guild_id, row.sportsbook_game_id, 'system', 'Game removed — parlay leg voided');
+    repaired += result.parlaysAffected;
+  }
+  if (repaired) console.log(`[7J-PARLAYVOIDLEG] Repaired ${repaired} parlay(s) stuck on refunded/removed lines.`);
+}
+
 async function settleParlaysForSportsbookGame(guildId, sportsbookGameId, winnerSide, issuedByUserId) {
   const parlayResult = await pool.query(
     `SELECT DISTINCT p.*
@@ -33557,7 +33976,13 @@ async function settleParlaysForSportsbookGame(guildId, sportsbookGameId, winnerS
 
     const legs = await pool.query(`SELECT * FROM sportsbook_parlay_legs WHERE parlay_id = $1`, [parlay.id]);
     const anyLost = legs.rows.some(leg => leg.status === 'lost');
-    const allSettled = legs.rows.every(leg => leg.status === 'won' || leg.status === 'lost');
+    // 7J-PARLAYVOIDLEG: a voided leg (its game was deleted/refunded) counts
+    // as settled and simply drops out of the payout, like a real sportsbook.
+    const allSettled = legs.rows.every(leg => leg.status === 'won' || leg.status === 'lost' || leg.status === 'void');
+    if (!anyLost && allSettled && legs.rows.some(leg => leg.status === 'void')) {
+      const liveOdds = legs.rows.filter(leg => leg.status === 'won').map(leg => leg.odds);
+      parlay.potential_payout = calculateParlayPayout(parlay.amount, liveOdds).payout;
+    }
 
     if (anyLost) {
       await pool.query(`UPDATE sportsbook_parlays SET status = 'lost', settled_at = NOW() WHERE id = $1`, [parlay.id]);
@@ -36642,9 +37067,9 @@ async function reportLeagueGameCore(interaction, game, homeScore, awayScore, ove
 
   await pool.query(
     `UPDATE league_games
-     SET status = 'final', home_score = $1, away_score = $2, winner_team_role_id = $3, reported_by_user_id = $4, updated_at = NOW()
+     SET status = 'final', home_score = $1, away_score = $2, winner_team_role_id = $3, reported_by_user_id = $4, loser_otl = $6, updated_at = NOW()
      WHERE id = $5`,
-    [homeScore, awayScore, winnerRoleId, interaction.user.id, game.id]
+    [homeScore, awayScore, winnerRoleId, interaction.user.id, game.id, Boolean(useOtl)]
   );
 
   const { conference: homeConference, division: homeDivision } = await getTeamConferenceDivisionForLeague(interaction.guild.id, activeLeague.league_id, game.home_team_name, activeLeague).catch(() => ({ conference: null, division: null }));
@@ -37175,7 +37600,13 @@ async function resetLeagueGameCore(interaction, game, reason = 'Game reset') {
     const loserPointsFor = homeWon ? awayScore : homeScore;
     const loserPointsAgainst = homeWon ? homeScore : awayScore;
     const winnerStandingsPoints = calculateStandingsPointsForLeague(activeLeague, 1, 0, 0, customSettings);
-    const loserStandingsPoints = calculateStandingsPointsForLeague(activeLeague, 0, 1, 0, customSettings);
+    // 7J-OTLGAMEFLAG: reverse an OTL as an OTL (otl -1, OTL points), not as a
+    // regular loss. Games reported before loser_otl existed read FALSE and
+    // still reverse as a regular loss — those need a manual standings fix.
+    const loserWasOtl = Boolean(game.loser_otl);
+    const loserStandingsPoints = loserWasOtl
+      ? calculateStandingsPointsForLeague(activeLeague, 0, 0, 0, { ...customSettings, otl_allowed: true }, 1)
+      : calculateStandingsPointsForLeague(activeLeague, 0, 1, 0, customSettings);
 
     await pool.query(
       `UPDATE league_standings
@@ -37190,13 +37621,14 @@ async function resetLeagueGameCore(interaction, game, reason = 'Game reset') {
 
     await pool.query(
       `UPDATE league_standings
-       SET losses = GREATEST(0, losses - 1),
+       SET losses = CASE WHEN $7::boolean THEN losses ELSE GREATEST(0, losses - 1) END,
+           otl = CASE WHEN $7::boolean THEN GREATEST(0, otl - 1) ELSE otl END,
            standings_points = GREATEST(0, standings_points - $1),
            points_for = GREATEST(0, points_for - $2),
            points_against = GREATEST(0, points_against - $3),
            updated_at = NOW()
        WHERE guild_id = $4 AND league_id = $5 AND team_role_id = $6`,
-      [loserStandingsPoints, loserPointsFor, loserPointsAgainst, interaction.guild.id, game.league_id, loserRoleId]
+      [loserStandingsPoints, loserPointsFor, loserPointsAgainst, interaction.guild.id, game.league_id, loserRoleId, loserWasOtl]
     );
   }
 
@@ -37207,6 +37639,7 @@ async function resetLeagueGameCore(interaction, game, reason = 'Game reset') {
          away_score = NULL,
          winner_team_role_id = NULL,
          reported_by_user_id = NULL,
+         loser_otl = FALSE,
          game_started_at = NULL,
          game_started_by_user_id = NULL,
          updated_at = NOW()
@@ -37858,6 +38291,7 @@ async function refundSportsbookGameBets(guild, sportsbookGame, issuedByUserId, r
   }
 
   await pool.query(`UPDATE sportsbook_games SET status = 'refunded', settled_at = NOW() WHERE id = $1`, [sportsbookGame.id]);
+  await voidParlayLegsForSportsbookGame(guild.id, sportsbookGame.id, issuedByUserId, reason).catch(err => console.error('[7J-PARLAYVOIDLEG] Void failed:', err?.message || err));
   await updateSportsbookPanel(guild).catch(() => null);
 
   const settings = await getCurrencySettings(guild.id);
@@ -37919,6 +38353,7 @@ async function closeStaleMaddenSportsbookLinesForLeague(guild, league, reason = 
       amountRefunded += Number(bet.amount) || 0;
     }
     await pool.query(`UPDATE sportsbook_games SET status = 'refunded', settled_at = NOW() WHERE id = $1`, [game.id]).catch(() => null);
+    await voidParlayLegsForSportsbookGame(guild.id, game.id, null, reason).catch(() => null); // 7J-PARLAYVOIDLEG
     // 7J-SPORTSBOOKPOINTERCLEAR: real bug, confirmed live — a Divisional
     // Playoff game (Packers @ Seahawks) never got a moneyline, even though
     // it was correctly identified as user-vs-user (props for it generated
@@ -38028,6 +38463,7 @@ async function closeStaleMaddenSportsbookLinesForWeek(guild, league, currentWeek
       amountRefunded += Number(bet.amount) || 0;
     }
     await pool.query(`UPDATE sportsbook_games SET status = 'refunded', settled_at = NOW() WHERE id = $1`, [game.id]).catch(() => null);
+    await voidParlayLegsForSportsbookGame(guild.id, game.id, null, reason).catch(() => null); // 7J-PARLAYVOIDLEG
     // 7J-SPORTSBOOKPOINTERCLEAR: see the identical comment in
     // closeStaleMaddenSportsbookLinesForLeague above — same fix, same real
     // bug, confirmed via the exact Packers @ Seahawks Divisional Playoff
@@ -38828,7 +39264,7 @@ function buildSetupGuideEmbed() {
         name: '7. Games, Standings, and Playoffs 🆓',
         value:
           'Non-Madden, open-schedule leagues: set a **Game Center Channel**, then post the Game Center panel — click **Add Game** to schedule a matchup with no typing; it opens a private thread per game with Report Score/Reset Game buttons built in.\n' +
-          'Manual backups: **/game add**, **/game report**, **/game reset**, **/game standings**.\n' +
+          'Manual backups: **/game report**, **/game reset**, **/game standings**, **/game adjuststandings**.\n' +
           'Playoffs run 🆓 Free at every tier: `/league playoffsettings` sets team count, and **Operations** → **Playoffs** (Start/Report) actually progresses the games through Game Center/threads. Only the visual auto-updating **bracket board** (Post/Refresh Bracket Panel) is 💎 Premium — without it, playoffs still work exactly the same, there\'s just no live bracket graphic.',
         inline: false,
       },
@@ -38870,7 +39306,7 @@ function buildQuickSetupEmbed() {
       { name: '4. Team roles + channels 🆓+💎', value: 'Channels & Roles → Auto Create Team Roles, then Auto-Setup Channels (in that order)', inline: true },
       { name: '5. Premium/trial servers 💎', value: 'Admin Panel → Server Setup → Auto Setup Server Channels', inline: true },
       { name: '6. Easy to forget 🆓', value: 'Onboarding DM, Welcome/Leave, language, Wagers (Admin Panel → Server Setup)', inline: true },
-      { name: '7. Start season 🆓', value: 'Panel → Game Center, or\n/game add + /game report', inline: true },
+      { name: '7. Start season 🆓', value: 'Panel → Game Center\n(Add Game, then Report Score in the thread)', inline: true },
       { name: '8. Track activity 🆓', value: '/activity\n/activityleaderboard', inline: true },
       { name: '9. Trade Analyzer/Packages 💎', value: 'Basic trade flow stays free —\nonly analysis tools are Premium', inline: true }
     )
@@ -38908,7 +39344,7 @@ function buildCommandsGuideEmbed() {
       {
         name: 'Games + Standings 🆓',
         value:
-          '/game add, /game report, /game reset, /game schedule, /game standings, /game adjuststandings\n' +
+          '/game report, /game reset, /game standings, /game adjuststandings\n' +
           '/league playoffsettings — playoff team count, 🆓 Free; running/advancing playoffs is 🆓 Free too, only the visual bracket board is 💎 Premium\n' +
           'Open-schedule leagues without game threads: Commissioner Panel → Game Center panel (Add Game → private matchup thread with built-in Report/Reset buttons)',
         inline: false,
@@ -38980,7 +39416,7 @@ function buildHelpEmbed() {
       {
         name: 'Regular League Members — Free',
         value:
-          '**/game schedule** and **/game standings** — league info.\n' +
+          '**/game standings** — league info.\n' +
           '**/activity**, **/activityleaderboard** — engagement tracking.\n' +
           '**/streamlink**, **/whogotnext**, **/coinflip** — quick utilities.',
         inline: false,
@@ -44922,7 +45358,7 @@ async function createConfiguredPanelFromSetup(interaction, league, panelType) {
       initFiles.push(new AttachmentBuilder(initLogoPng, { name: 'standings-logos.png' }));
       initEmbed.setImage('attachment://standings-logos.png');
     }
-    const message = await channel.send({ embeds: [initEmbed], files: initFiles });
+    const message = await channel.send({ embeds: [initEmbed], files: initFiles, components: buildStandingsPanelComponents(league) });
     await savePanel(league, 'standings', channel.id, message.id);
     return 'Standings panel created/refreshed in ' + channel.toString() + '.';
   }
@@ -50190,6 +50626,34 @@ function buildMaddenTradeBlockBoardEmbedFromRows(league, rows, { page = 0, pageS
   return embed;
 }
 
+// 7J-GENERICBLOCKNEGOTIATE: per Hxxdie — on a non-Madden league the trade
+// block's "View a player or start a negotiation" dropdown always answered
+// "No player found", because it only looked the name up in Madden's
+// EA-synced roster tables, which are always empty outside Madden. Non-Madden
+// leagues now get the listing itself (team, owner, position, OVR, seeking,
+// notes) plus a working Start Negotiation button that opens the same private
+// negotiation thread as Offer a Trade. Player attributes/cards can replace
+// this card later once a player-data source exists.
+function tradeBlockEntryShortKey(playerKey) {
+  return createHash('sha1').update(String(playerKey || '')).digest('hex').slice(0, 20);
+}
+
+async function findGenericTradeBlockEntryByShortKey(guildId, leagueId, shortKey) {
+  const result = await pool.query(
+    `SELECT * FROM madden_trade_block_entries WHERE guild_id = $1 AND league_id = $2 AND is_active = TRUE`,
+    [guildId, String(leagueId)]
+  ).catch(() => ({ rows: [] }));
+  return (result.rows || []).find(r => tradeBlockEntryShortKey(r.player_key) === shortKey) || null;
+}
+
+async function resolveTradeBlockEntryTeam(guild, league, entry) {
+  const teams = await getLeagueTeamRoles(league.league_id).catch(() => []);
+  const wanted = String(entry.team_name || '').trim().toLowerCase();
+  const team = teams.find(t => String(t.role_name || '').trim().toLowerCase() === wanted) || null;
+  const owner = team ? await findTeamOwnerByRoleId(guild, team.role_id).catch(() => null) : null;
+  return { team, owner };
+}
+
 function buildMaddenTradeBlockBoardComponents(leagueId, page, totalPages, sort = 'value', position = null, pageRows = [], isMadden = true) {
   const currentPage = Number(page || 0);
   const lastPage = Math.max(1, Number(totalPages || 1)) - 1;
@@ -50253,7 +50717,10 @@ function buildMaddenTradeBlockBoardComponents(leagueId, page, totalPages, sort =
       .setPlaceholder('View a player or start a negotiation...')
       .addOptions(pageRows.slice(0, 25).map(r => ({
         label: String(r.player_name || 'Unknown').slice(0, 100),
-        value: String(r.player_name || 'unknown').slice(0, 100),
+        // 7J-GENERICBLOCKNEGOTIATE: non-Madden rows carry a short hash of
+        // their player_key (unique per player+team) so the handler can find
+        // the exact listing — two teams can list the same name.
+        value: !isMadden && r.player_key ? 'pk:' + tradeBlockEntryShortKey(r.player_key) : String(r.player_name || 'unknown').slice(0, 100),
         description: `${maddenTeamDisplayName(r.team_name)} • ${r.position || 'POS'} • ${r.overall || 'N/A'} OVR`.slice(0, 100),
       })));
     rows.push(new ActionRowBuilder().addComponents(playerMenu));
@@ -77949,7 +78416,7 @@ function buildMaddenLeagueEmbed(league, summary) {
       { name: 'External Franchise ID', value: summary.settings.external_franchise_id || 'Not set', inline: true },
       { name: 'Game Thread Channel', value: summary.settings.game_threads_channel_id ? '<#' + summary.settings.game_threads_channel_id + '>' : 'Not set — use /maddengames setup', inline: true },
       { name: 'League Bridge', value: 'Uses existing GG Sports league roles, standings, sportsbook, activity, legacy, shop, avatar, and badge systems.', inline: false },
-      { name: 'Next Commands', value: '/madden teams\n/madden franchise\n/game add\n/game report', inline: false }
+      { name: 'Next Commands', value: '/madden teams\n/madden franchise', inline: false }
     )
     .setFooter({ text: 'GG Sports • Madden Foundation' })
     .setTimestamp();
