@@ -2005,6 +2005,10 @@ async function initDatabase() {
   // league. Off by default so leagues that started playoffs before this
   // existed aren't suddenly surprised by an extra stage.
   await pool.query(`ALTER TABLE league_custom_settings ADD COLUMN IF NOT EXISTS play_in_enabled BOOLEAN NOT NULL DEFAULT FALSE`);
+  // 7J-PLAYOFFSTYLE: 'sport' = the real league's format (NHL divisions +
+  // wildcards, NFL byes/reseed, MLB byes...), 'standard' = plain top-N per
+  // conference seeded 1v8, 2v7, 3v6, 4v5 in a fixed bracket.
+  await pool.query(`ALTER TABLE league_custom_settings ADD COLUMN IF NOT EXISTS playoff_bracket_style TEXT NOT NULL DEFAULT 'sport'`);
   // 7J-AUTOAWARDS: holds the current season's designated MVP until Start
   // New Season archives it into user_season_history.mvp and clears this
   // back out. Champion doesn't need an equivalent — that's derived
@@ -2244,6 +2248,61 @@ async function initDatabase() {
   // reversed it as a regular loss (losses -1, loss points) while leaving the
   // team's otl count inflated forever. Recorded at report time now.
   await pool.query(`ALTER TABLE league_games ADD COLUMN IF NOT EXISTS loser_otl BOOLEAN NOT NULL DEFAULT FALSE`);
+  // 7J-BATCH2: Who's Got Next -> Accept creates games with a provisional
+  // home/away (settled by Coin Toss / confirmed Swap, or auto-locked).
+  await pool.query(`ALTER TABLE league_games ADD COLUMN IF NOT EXISTS home_away_provisional BOOLEAN NOT NULL DEFAULT FALSE`);
+  await pool.query(`ALTER TABLE league_games ADD COLUMN IF NOT EXISTS home_away_message_id TEXT`);
+  await pool.query(`ALTER TABLE league_games ADD COLUMN IF NOT EXISTS swap_requested_by_user_id TEXT`);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS whogotnext_calls (
+      id UUID PRIMARY KEY,
+      guild_id TEXT NOT NULL,
+      league_id UUID NOT NULL,
+      poster_user_id TEXT NOT NULL,
+      poster_team_role_id TEXT NOT NULL,
+      poster_team_name TEXT NOT NULL,
+      channel_id TEXT,
+      message_id TEXT,
+      status TEXT NOT NULL DEFAULT 'open',
+      accepted_by_user_id TEXT,
+      game_id UUID,
+      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      expires_at TIMESTAMP NOT NULL
+    )
+  `);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_whogotnext_calls_open ON whogotnext_calls (status, expires_at)`);
+  // 7J-BATCH2: Log a Played Game — owner logs a game that was played but
+  // never created/reported; opponent confirms, or staff decides (dispute /
+  // no answer in 24h / CPU opponent).
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS league_logged_games (
+      id UUID PRIMARY KEY,
+      guild_id TEXT NOT NULL,
+      league_id UUID NOT NULL,
+      submitter_user_id TEXT NOT NULL,
+      submitter_team_role_id TEXT NOT NULL,
+      submitter_team_name TEXT NOT NULL,
+      opponent_team_role_id TEXT NOT NULL,
+      opponent_team_name TEXT NOT NULL,
+      opponent_user_id TEXT,
+      home_team_role_id TEXT NOT NULL,
+      away_team_role_id TEXT NOT NULL,
+      home_score INTEGER NOT NULL,
+      away_score INTEGER NOT NULL,
+      overtime_loss BOOLEAN NOT NULL DEFAULT FALSE,
+      notes TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      channel_id TEXT,
+      message_id TEXT,
+      staff_message_id TEXT,
+      dispute_reason TEXT,
+      decided_by_user_id TEXT,
+      league_game_id UUID,
+      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      decided_at TIMESTAMP
+    )
+  `);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_league_logged_games_status ON league_logged_games (status, created_at)`);
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_league_games_active ON league_games (guild_id, league_id, week_label) WHERE archived_at IS NULL`);
   // 7J-48LOCK: Track H item 26 — anti-late-betting exploit. Authoritative
   // per-game record of whether "Game Started" was pressed, since a single
@@ -7074,16 +7133,35 @@ function makePlayoffSeries(teamA, teamB, seriesLength, conference = null) {
 // Standard "1v8, 2v7, 3v6, 4v5"-style fixed bracket within one conference —
 // shared by NBA, MLS, and the generic fallback, all of which use this exact
 // shape once seeding is settled.
-function buildStandardBracketSeriesForConference(teamsSortedBySeed, seriesLength, conference) {
-  const series = [];
-  let i = 0;
-  let j = teamsSortedBySeed.length - 1;
-  while (i < j) {
-    series.push(makePlayoffSeries(teamsSortedBySeed[i], teamsSortedBySeed[j], seriesLength, conference));
-    i += 1;
-    j -= 1;
+// 7J-BRACKETORDER: per Hxxdie (live NHL league) — round 1 was built as
+// [1v8, 2v7, 3v6, 4v5], and every later round pairs ADJACENT winners, so
+// round 2 came out as (1/8 vs 2/7) and (3/6 vs 4/5) — wrong. A real seeded
+// bracket keeps 1 and 2 apart until the final of the group: round 1 is now
+// laid out in standard bracket order (8 teams: 1v8, 4v5, 2v7, 3v6), which
+// makes round 2 (1/8 vs 4/5) and (2/7 vs 3/6) fall out of the existing
+// adjacent pairing. Non-power-of-2 fields pad to the next power of 2 and
+// the top seeds get the byes.
+function standardBracketSeedOrder(size) {
+  let order = [1];
+  while (order.length < size) {
+    const nextSize = order.length * 2;
+    order = order.flatMap(seed => [seed, nextSize + 1 - seed]);
   }
-  if (i === j) series.push(makePlayoffSeries(teamsSortedBySeed[i], null, seriesLength, conference));
+  return order;
+}
+
+function buildStandardBracketSeriesForConference(teamsSortedBySeed, seriesLength, conference) {
+  const count = teamsSortedBySeed.length;
+  if (count < 2) return count === 1 ? [makePlayoffSeries(teamsSortedBySeed[0], null, seriesLength, conference)] : [];
+  let size = 1;
+  while (size < count) size *= 2;
+  const order = standardBracketSeedOrder(size);
+  const series = [];
+  for (let k = 0; k < order.length; k += 2) {
+    const higher = teamsSortedBySeed[order[k] - 1];
+    const lower = order[k + 1] <= count ? teamsSortedBySeed[order[k + 1] - 1] : null;
+    if (higher) series.push(makePlayoffSeries(higher, lower, seriesLength, conference));
+  }
   return series;
 }
 
@@ -7134,13 +7212,21 @@ function buildInitialPlayoffRound(seededTeams, seriesLengths, formatKey = 'gener
     const series = [];
     for (const conference of byConference) {
       const teams = seededTeams.filter(t => t.conference === conference);
-      const divisions = [...new Set(teams.map(t => t.division).filter(Boolean))].slice(0, 2);
+      // 7J-NHLWILDCARDDIV: per Hxxdie (live NHL league) — wildcard teams
+      // still carry their own stored division from the standings row and
+      // have no divisionRank (sorted as 0), so they landed at the TOP of
+      // their division's list: a wildcard became the "division leader",
+      // played itself (Montreal vs Montreal), and real top-3 teams vanished
+      // from the bracket. Division groups are now built from the
+      // division-qualifiers only.
+      const divisionQualifiers = teams.filter(t => t.qualifyType !== 'wildcard');
+      const divisions = [...new Set(divisionQualifiers.map(t => t.division).filter(Boolean))].slice(0, 2);
       const fallbackToStandard = () => series.push(...buildStandardBracketSeriesForConference([...teams].sort((a, b) => (a.seed || 0) - (b.seed || 0)), seriesLength, conference));
       if (divisions.length < 2) { fallbackToStandard(); continue; }
 
       const [divA, divB] = divisions;
-      const divATeams = teams.filter(t => t.division === divA).sort((a, b) => (a.divisionRank || 0) - (b.divisionRank || 0));
-      const divBTeams = teams.filter(t => t.division === divB).sort((a, b) => (a.divisionRank || 0) - (b.divisionRank || 0));
+      const divATeams = divisionQualifiers.filter(t => t.division === divA).sort((a, b) => (a.divisionRank || 0) - (b.divisionRank || 0));
+      const divBTeams = divisionQualifiers.filter(t => t.division === divB).sort((a, b) => (a.divisionRank || 0) - (b.divisionRank || 0));
       const wildcards = teams.filter(t => t.qualifyType === 'wildcard').sort((a, b) => (a.wildcardRank || 0) - (b.wildcardRank || 0));
       const [wcBetter, wcWorse] = wildcards;
       const divALeader = divATeams[0];
@@ -7355,10 +7441,14 @@ function buildNbaMainBracketFromPlayIn(playInSeedsSnapshot, game1And2Round, game
 // Skips bye series (no real opponent to thread against) and fails soft
 // per-thread, since one bad create shouldn't block the rest of the round.
 async function createPlayoffSeriesThreads(guild, league, roundSeries, roundNumber) {
-  const channelId = league.game_threads_channel_id;
-  if (!channelId) return { created: 0, skipped: roundSeries.length };
+  // 7J-PLAYOFFTHREADCHANNEL: per Hxxdie — this only ever looked at
+  // game_threads_channel_id, which is the MADDEN game-threads channel.
+  // Non-Madden leagues use the Game Center channel and never have that
+  // set, so every non-Madden playoff silently created zero series threads.
+  const channelId = league.game_threads_channel_id || league.game_center_channel_id;
+  if (!channelId) return { created: 0, skipped: roundSeries.length, reason: 'no Game Center channel is configured' };
   const channel = await guild.channels.fetch(channelId).catch(() => null);
-  if (!channel?.isTextBased?.()) return { created: 0, skipped: roundSeries.length };
+  if (!channel?.isTextBased?.()) return { created: 0, skipped: roundSeries.length, reason: 'the Game Center channel could not be found' };
 
   let created = 0;
   for (const series of roundSeries) {
@@ -7742,7 +7832,7 @@ async function recordPlayoffGameResult(guild, league, leagueId, seriesId, winner
       } else {
         const customSettings = await ensureLeagueCustomSettings(league).catch(() => ({}));
         const seriesLengths = Array.isArray(customSettings.playoff_series_lengths) && customSettings.playoff_series_lengths.length ? customSettings.playoff_series_lengths : [1];
-        const nextRound = buildNextPlayoffRound(roundSeries, seriesLengths, roundIndex + 1, getPlayoffFormatKey(league));
+        const nextRound = buildNextPlayoffRound(roundSeries, seriesLengths, roundIndex + 1, getEffectivePlayoffFormatKey(league, customSettings));
         await createPlayoffSeriesThreads(guild, league, nextRound, roundIndex + 2).catch(err => console.error('[Playoffs] Next round thread creation failed:', err?.message || err));
         bracket[roundIndex] = roundSeries;
         bracket.push(nextRound);
@@ -8154,6 +8244,14 @@ function buildPlayoffsOpsBackRow(leagueId) {
   );
 }
 
+// 7J-PLAYOFFREGEN: true when playoffs are on round 1 and not a single
+// playoff game (bye auto-advances aside) has been recorded.
+function isPlayoffBracketUnplayed(bracketState) {
+  const bracket = Array.isArray(bracketState?.bracket) ? bracketState.bracket : [];
+  if (bracketState?.status !== 'in_progress' || bracket.length !== 1) return false;
+  return (bracket[0] || []).every(series => series.bye || (!series.winner && !(series.games || []).length && !Number(series.winsA) && !Number(series.winsB)));
+}
+
 async function buildPlayoffsOpsPayload(guild, league) {
   const result = await pool.query(`SELECT * FROM league_playoff_brackets WHERE league_id = $1`, [league.league_id]).catch(() => ({ rows: [] }));
   const bracketState = result.rows?.[0] || { status: 'not_started', bracket: [], current_round: 0 };
@@ -8168,17 +8266,36 @@ async function buildPlayoffsOpsPayload(guild, league) {
     // not every NBA-format league wants the extra stage. Only shown before
     // playoffs are running (changing it mid-playoffs would be meaningless —
     // the seeding/threads for the current bracket are already locked in).
-    if (getPlayoffFormatKey(league) === 'nba') {
-      const customSettings = await ensureLeagueCustomSettings(league).catch(() => ({}));
-      rows.push(new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId('commissioner_playoffs_toggle_playin:' + league.league_id).setLabel(customSettings.play_in_enabled ? 'Disable Play-In Tournament' : 'Enable Play-In Tournament').setEmoji('🎟️').setStyle(ButtonStyle.Secondary)
-      ));
+    const styleSettings = await ensureLeagueCustomSettings(league).catch(() => ({}));
+    const sportFormatKey = getPlayoffFormatKey(league);
+    const optionRow = new ActionRowBuilder();
+    // 7J-PLAYOFFSTYLE: real-sport format vs plain 1v8 seeding. Not offered
+    // for 'generic' leagues (already standard) or Madden (EA-driven).
+    if (sportFormatKey !== 'generic' && !isMaddenLeague(league)) {
+      const isStandard = styleSettings.playoff_bracket_style === 'standard';
+      optionRow.addComponents(
+        new ButtonBuilder().setCustomId('commissioner_playoffs_toggle_style:' + league.league_id)
+          .setLabel(isStandard ? 'Bracket: Standard 1v8 (switch to ' + sportFormatKey.toUpperCase() + ' format)' : 'Bracket: ' + sportFormatKey.toUpperCase() + ' format (switch to Standard 1v8)')
+          .setEmoji('🧩').setStyle(ButtonStyle.Secondary)
+      );
     }
+    if (sportFormatKey === 'nba' && styleSettings.playoff_bracket_style !== 'standard') {
+      optionRow.addComponents(
+        new ButtonBuilder().setCustomId('commissioner_playoffs_toggle_playin:' + league.league_id).setLabel(styleSettings.play_in_enabled ? 'Disable Play-In Tournament' : 'Enable Play-In Tournament').setEmoji('🎟️').setStyle(ButtonStyle.Secondary)
+      );
+    }
+    if (optionRow.components.length) rows.push(optionRow);
   } else {
-    rows.push(new ActionRowBuilder().addComponents(
+    const actionRow = new ActionRowBuilder().addComponents(
       new ButtonBuilder().setCustomId('commissioner_playoffs_report:' + league.league_id).setLabel('Report Result').setEmoji('📋').setStyle(ButtonStyle.Primary),
       new ButtonBuilder().setCustomId('commissioner_playoffs_postpanel:' + league.league_id).setLabel('Post/Refresh Bracket Panel').setEmoji('📣').setStyle(ButtonStyle.Secondary),
-    ));
+    );
+    // 7J-PLAYOFFREGEN: a wrong bracket can be thrown away and re-seeded,
+    // but only while nothing has been played in it yet.
+    if (isPlayoffBracketUnplayed(bracketState)) {
+      actionRow.addComponents(new ButtonBuilder().setCustomId('commissioner_playoffs_regen:' + league.league_id).setLabel('Regenerate Bracket').setEmoji('♻️').setStyle(ButtonStyle.Danger));
+    }
+    rows.push(actionRow);
   }
   rows.push(buildPlayoffsOpsBackRow(league.league_id));
   return { embeds: [embed], components: rows };
@@ -8811,6 +8928,14 @@ async function getStandingsRows(guildId, leagueId) {
 // dedicated case here — a league using this feature for a soccer league
 // anyway gets the generic system, which is an optional add-on, not a claim
 // that real EPL works this way.
+// 7J-PLAYOFFSTYLE: the format actually used to SEED and BUILD the bracket.
+// 'standard' style turns any sport into the generic fixed bracket; round
+// names (Stanley Cup Final etc.) still come from getPlayoffFormatKey.
+function getEffectivePlayoffFormatKey(league, customSettings) {
+  if (customSettings?.playoff_bracket_style === 'standard') return 'generic';
+  return getPlayoffFormatKey(league);
+}
+
 function getPlayoffFormatKey(league) {
   if (isMlbLeague(league)) return 'mlb';
   if (isNhlLeague(league)) return 'nhl';
@@ -9318,8 +9443,31 @@ async function selectTopRecordPlayoffTeams(guildId, league, standingsRows, teamC
   return seeded;
 }
 
+// 7J-PLAYOFFSTYLE: standard seeding — the league's Playoff Teams count is
+// the TOTAL, split evenly across conferences (16 with East/West = top 8 in
+// each), each conference seeded 1..N by standings order.
+async function selectStandardSeededPlayoffTeams(guildId, league, standingsRows) {
+  const withConference = await Promise.all(standingsRows.map(async team => {
+    const { conference } = await getTeamConferenceDivisionForLeague(guildId, league.league_id, team.team_name, league).catch(() => ({}));
+    return { ...team, resolvedConference: conference || 'Conference' };
+  }));
+  const conferences = [...new Set(withConference.map(t => t.resolvedConference))];
+  const total = Number(league.playoff_team_count || 8);
+  const perConference = Math.max(2, Math.floor(total / Math.max(1, conferences.length)));
+  const seeded = [];
+  for (const conference of conferences) {
+    withConference.filter(t => t.resolvedConference === conference).slice(0, perConference)
+      .forEach((team, index) => seeded.push({ ...team, seed: index + 1, conference }));
+  }
+  return seeded;
+}
+
 async function selectPlayoffTeamsForLeague(guildId, league) {
   const standingsRows = await getStandingsRows(guildId, league.league_id);
+  const styleSettings = await ensureLeagueCustomSettings(league).catch(() => null);
+  if (styleSettings?.playoff_bracket_style === 'standard' && getPlayoffFormatKey(league) !== 'generic') {
+    return selectStandardSeededPlayoffTeams(guildId, league, standingsRows);
+  }
   const formatKey = getPlayoffFormatKey(league);
 
   if (formatKey === 'nfl') return selectNflPlayoffTeams(guildId, league, standingsRows);
@@ -9434,6 +9582,8 @@ async function applyManualStandingsAdjustment(guild, league, teamRoleId, teamNam
 function buildStandingsPanelComponents(league) {
   if (!league?.league_id || getLeagueSportKey(league) === 'madden') return [];
   return [new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('results_view:' + league.league_id).setLabel('Results').setEmoji('📋').setStyle(ButtonStyle.Primary),
+    new ButtonBuilder().setCustomId('standingsrec_start:' + league.league_id).setLabel('Record Missed Result (Staff)').setEmoji('📝').setStyle(ButtonStyle.Secondary),
     new ButtonBuilder().setCustomId('standingsadj_start:' + league.league_id).setLabel('Adjust Standings (Staff)').setEmoji('🛠️').setStyle(ButtonStyle.Secondary),
   )];
 }
@@ -12893,6 +13043,8 @@ client.once(Events.ClientReady, async () => {
     // 7J-PARLAYVOIDLEG: non-blocking, idempotent repair of parlays stuck
     // on refunded/removed lines from before the fix.
     repairParlaysStuckOnRefundedLines().catch(err => console.error('[7J-PARLAYVOIDLEG] Boot repair failed:', err?.message || err));
+    startGameCenterHelpersLoop();
+    console.log("Game Center helpers loop started (Who's Got Next expiry, home/away auto-lock, logged-game escalation).");
 
     const application = await client.application?.fetch().catch(() => null);
     if (application?.owner?.id && !botOwnerUserId) botOwnerUserId = application.owner.id;
@@ -21075,6 +21227,454 @@ if (interaction.commandName === 'avatar') {
       return;
     }
 
+    // ---- 7J-BATCH2: Results list ------------------------------------------
+    if (interaction.isButton() && interaction.customId.startsWith('results_view:')) {
+      const league = await getLeagueById(interaction.customId.split(':')[1]);
+      if (!league) { await interaction.reply({ content: 'League not found.', ephemeral: true }); return; }
+      await interaction.deferReply({ ephemeral: true });
+      const isStaff = await userCanUseLeagueSetup(interaction, league);
+      await interaction.editReply(await buildLeagueResultsPayload(interaction.guild, league, { isStaff }));
+      return;
+    }
+
+    if (interaction.isStringSelectMenu() && interaction.customId.startsWith('results_team:')) {
+      const league = await getLeagueById(interaction.customId.split(':')[1]);
+      if (!league) { await interaction.update({ content: 'League not found.', embeds: [], components: [] }); return; }
+      await interaction.deferUpdate();
+      const isStaff = await userCanUseLeagueSetup(interaction, league);
+      await interaction.editReply(await buildLeagueResultsPayload(interaction.guild, league, { teamRoleId: interaction.values[0], isStaff }));
+      return;
+    }
+
+    if (interaction.isButton() && interaction.customId.startsWith('results_page:')) {
+      const [, leagueId, teamKey, pageRaw] = interaction.customId.split(':');
+      const league = await getLeagueById(leagueId);
+      if (!league) { await interaction.update({ content: 'League not found.', embeds: [], components: [] }); return; }
+      await interaction.deferUpdate();
+      const isStaff = await userCanUseLeagueSetup(interaction, league);
+      await interaction.editReply(await buildLeagueResultsPayload(interaction.guild, league, { teamRoleId: teamKey, page: Number(pageRaw) || 0, isStaff }));
+      return;
+    }
+
+    if (interaction.isButton() && interaction.customId.startsWith('results_open:')) {
+      const league = await getLeagueById(interaction.customId.split(':')[1]);
+      if (!league) { await interaction.reply({ content: 'League not found.', ephemeral: true }); return; }
+      if (!(await userCanUseLeagueSetup(interaction, league))) { await interaction.reply({ content: 'Staff only.', ephemeral: true }); return; }
+      await interaction.deferReply({ ephemeral: true });
+      await interaction.editReply({ embeds: [await buildLeagueOpenGamesStaffEmbed(interaction.guild, league)] });
+      return;
+    }
+
+    // ---- 7J-BATCH2: Record Missed Result (staff, Standings board) ---------
+    if (interaction.isButton() && interaction.customId.startsWith('standingsrec_start:')) {
+      const league = await getLeagueById(interaction.customId.split(':')[1]);
+      if (!league) { await interaction.reply({ content: 'League not found.', ephemeral: true }); return; }
+      if (!(await userCanUseLeagueSetup(interaction, league))) { await interaction.reply({ content: 'Only league staff can record results.', ephemeral: true }); return; }
+      const teams = await getLeagueTeamRoles(league.league_id);
+      if (teams.length < 2) { await interaction.reply({ content: 'This league needs at least two registered teams.', ephemeral: true }); return; }
+      await interaction.reply({
+        content: '📝 **Record Missed Result** — step 1 of 3: who was the **home** team?\nThis creates a real game record (shows in Results, head-to-head, streaks) and updates standings exactly like a normal report.',
+        components: buildTeamPickerRows(teams, `standingsrec_home:${league.league_id}`, 'Home team'),
+        ephemeral: true,
+      });
+      return;
+    }
+
+    if (interaction.isStringSelectMenu() && interaction.customId.startsWith('standingsrec_home:')) {
+      const leagueId = interaction.customId.split(':')[1];
+      const homeRoleId = interaction.values[0];
+      const teams = (await getLeagueTeamRoles(leagueId)).filter(t => t.role_id !== homeRoleId);
+      const homeName = (await getLeagueTeamRoles(leagueId)).find(t => t.role_id === homeRoleId)?.role_name || 'Home';
+      await interaction.update({
+        content: `📝 **Record Missed Result** — step 2 of 3: home is **${homeName}**. Who was the **away** team?`,
+        components: buildTeamPickerRows(teams, `standingsrec_away:${leagueId}:${homeRoleId}`, 'Away team'),
+      });
+      return;
+    }
+
+    if (interaction.isStringSelectMenu() && interaction.customId.startsWith('standingsrec_away:')) {
+      const [, leagueId, homeRoleId] = interaction.customId.split(':');
+      const awayRoleId = interaction.values[0];
+      const teams = await getLeagueTeamRoles(leagueId);
+      const homeName = teams.find(t => t.role_id === homeRoleId)?.role_name || 'Home';
+      const awayName = teams.find(t => t.role_id === awayRoleId)?.role_name || 'Away';
+      const modal = new ModalBuilder()
+        .setCustomId(`standingsrec_modal:${leagueId}:${homeRoleId}:${awayRoleId}`)
+        .setTitle('Record Missed Result')
+        .addComponents(
+          new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('home_score').setLabel(`${homeName} score (home)`.slice(0, 45)).setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(4)),
+          new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('away_score').setLabel(`${awayName} score (away)`.slice(0, 45)).setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(4)),
+          new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('overtime_loss').setLabel('Decided in OT/shootout? (yes/no)').setStyle(TextInputStyle.Short).setRequired(false).setPlaceholder('Leave blank if not')),
+        );
+      await interaction.showModal(modal);
+      return;
+    }
+
+    if (interaction.isModalSubmit() && interaction.customId.startsWith('standingsrec_modal:')) {
+      const [, leagueId, homeRoleId, awayRoleId] = interaction.customId.split(':');
+      const league = await getLeagueById(leagueId);
+      if (!league || !(await userCanUseLeagueSetup(interaction, league))) { await interaction.reply({ content: 'Only league staff can record results.', ephemeral: true }); return; }
+      const homeScore = Number.parseInt(interaction.fields.getTextInputValue('home_score'), 10);
+      const awayScore = Number.parseInt(interaction.fields.getTextInputValue('away_score'), 10);
+      if (!Number.isInteger(homeScore) || !Number.isInteger(awayScore) || homeScore < 0 || awayScore < 0) {
+        await interaction.reply({ content: 'Scores must be whole numbers 0 or greater.', ephemeral: true });
+        return;
+      }
+      const overtimeLoss = parseYesNo(interaction.fields.getTextInputValue('overtime_loss'));
+      await interaction.deferReply({ ephemeral: true });
+      const teams = await getLeagueTeamRoles(leagueId);
+      const homeName = teams.find(t => t.role_id === homeRoleId)?.role_name || 'Home';
+      const awayName = teams.find(t => t.role_id === awayRoleId)?.role_name || 'Away';
+      const result = await recordCompletedLeagueGame(interaction.guild, league, { homeRoleId, homeName, awayRoleId, awayName, homeScore, awayScore, overtimeLoss, actorUserId: interaction.user.id });
+      if (result.ok) {
+        await logLeagueSettingChange(league, interaction.user.id, 'Missed result recorded', 'not recorded', `${awayName} ${awayScore} @ ${homeName} ${homeScore}${overtimeLoss ? ' (OT)' : ''}`).catch(() => null);
+      }
+      await interaction.editReply({ content: (result.ok ? '✅ Recorded. ' : '❌ ') + result.message });
+      return;
+    }
+
+    // ---- 7J-BATCH2: Log a Played Game (owners, Game Center) ---------------
+    if (interaction.isButton() && interaction.customId.startsWith('gamecenter_log:')) {
+      const league = await getLeagueById(interaction.customId.split(':')[1]);
+      if (!league) { await interaction.reply({ content: 'League not found.', ephemeral: true }); return; }
+      const member = await interaction.guild.members.fetch(interaction.user.id).catch(() => null);
+      const myTeam = member ? await getMemberTeamForLeague(member, league) : null;
+      if (!myTeam) { await interaction.reply({ content: "You need to own (or GM) a team in this league to log a game.", ephemeral: true }); return; }
+      const teams = (await getLeagueTeamRoles(league.league_id)).filter(t => t.role_id !== myTeam.roleId);
+      await interaction.reply({
+        content: `📝 **Log a Played Game** for **${myTeam.name}** — for a game you already played that never got created or reported. Who did you play?\nYour opponent will be asked to confirm it.`,
+        components: buildTeamPickerRows(teams, `gamelog_opp:${league.league_id}`, 'Opponent'),
+        ephemeral: true,
+      });
+      return;
+    }
+
+    if (interaction.isStringSelectMenu() && interaction.customId.startsWith('gamelog_opp:')) {
+      const leagueId = interaction.customId.split(':')[1];
+      const oppRoleId = interaction.values[0];
+      const league = await getLeagueById(leagueId);
+      const member = await interaction.guild.members.fetch(interaction.user.id).catch(() => null);
+      const myTeam = league && member ? await getMemberTeamForLeague(member, league) : null;
+      if (!myTeam) { await interaction.update({ content: "You need to own (or GM) a team in this league to log a game.", components: [] }); return; }
+      // An existing, still-open game between these two should be reported in
+      // its own thread, not logged a second time.
+      const existing = await pool.query(
+        `SELECT * FROM league_games WHERE guild_id = $1 AND league_id = $2 AND status != 'final' AND archived_at IS NULL
+           AND ((home_team_role_id = $3 AND away_team_role_id = $4) OR (home_team_role_id = $4 AND away_team_role_id = $3)) LIMIT 1`,
+        [interaction.guild.id, leagueId, myTeam.roleId, oppRoleId]
+      ).catch(() => ({ rows: [] }));
+      if (existing.rows[0]) {
+        const g = existing.rows[0];
+        await interaction.update({ content: `There's already an open game between you two — **${g.away_team_name} @ ${g.home_team_name}**${g.thread_id ? ` (<#${g.thread_id}>)` : ''}. Report the score there instead.`, components: [] });
+        return;
+      }
+      const oppName = (await getLeagueTeamRoles(leagueId)).find(t => t.role_id === oppRoleId)?.role_name || 'Opponent';
+      const modal = new ModalBuilder()
+        .setCustomId(`gamelog_modal:${leagueId}:${oppRoleId}`)
+        .setTitle('Log a Played Game')
+        .addComponents(
+          new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('my_score').setLabel(`${myTeam.name} score`.slice(0, 45)).setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(4)),
+          new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('opp_score').setLabel(`${oppName} score`.slice(0, 45)).setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(4)),
+          new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('was_home').setLabel('Were you the home team? (yes/no)').setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(3)),
+          new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('overtime_loss').setLabel('Decided in OT/shootout? (yes/no)').setStyle(TextInputStyle.Short).setRequired(false).setPlaceholder('Leave blank if not')),
+          new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('notes').setLabel('Notes for your opponent/staff (optional)').setStyle(TextInputStyle.Paragraph).setRequired(false).setMaxLength(500)),
+        );
+      await interaction.showModal(modal);
+      return;
+    }
+
+    if (interaction.isModalSubmit() && interaction.customId.startsWith('gamelog_modal:')) {
+      const [, leagueId, oppRoleId] = interaction.customId.split(':');
+      const league = await getLeagueById(leagueId);
+      const member = await interaction.guild.members.fetch(interaction.user.id).catch(() => null);
+      const myTeam = league && member ? await getMemberTeamForLeague(member, league) : null;
+      if (!myTeam) { await interaction.reply({ content: "You need to own (or GM) a team in this league to log a game.", ephemeral: true }); return; }
+      const myScore = Number.parseInt(interaction.fields.getTextInputValue('my_score'), 10);
+      const oppScore = Number.parseInt(interaction.fields.getTextInputValue('opp_score'), 10);
+      if (!Number.isInteger(myScore) || !Number.isInteger(oppScore) || myScore < 0 || oppScore < 0) {
+        await interaction.reply({ content: 'Scores must be whole numbers 0 or greater.', ephemeral: true });
+        return;
+      }
+      const wasHomeRaw = String(interaction.fields.getTextInputValue('was_home') || '').trim();
+      if (!/^(y(es)?|no?)$/i.test(wasHomeRaw)) { await interaction.reply({ content: 'Answer **yes** or **no** for whether you were the home team.', ephemeral: true }); return; }
+      const wasHome = parseYesNo(wasHomeRaw);
+      const overtimeLoss = parseYesNo(interaction.fields.getTextInputValue('overtime_loss'));
+      const notes = (interaction.fields.getTextInputValue('notes') || '').trim() || null;
+      const homeScore = wasHome ? myScore : oppScore;
+      const awayScore = wasHome ? oppScore : myScore;
+      const invalid = await validateLoggedScore(league, homeScore, awayScore, overtimeLoss);
+      if (invalid) { await interaction.reply({ content: invalid, ephemeral: true }); return; }
+
+      await interaction.deferReply({ ephemeral: true });
+      const oppName = (await getLeagueTeamRoles(leagueId)).find(t => t.role_id === oppRoleId)?.role_name || 'Opponent';
+      const opponentOwner = await findTeamOwnerByRoleId(interaction.guild, oppRoleId).catch(() => null);
+      const logId = randomUUID();
+      await pool.query(
+        `INSERT INTO league_logged_games (id, guild_id, league_id, submitter_user_id, submitter_team_role_id, submitter_team_name, opponent_team_role_id, opponent_team_name, opponent_user_id,
+           home_team_role_id, away_team_role_id, home_score, away_score, overtime_loss, notes, status)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'pending')`,
+        [logId, interaction.guild.id, leagueId, interaction.user.id, myTeam.roleId, myTeam.name, oppRoleId, oppName, opponentOwner?.id || null,
+          wasHome ? myTeam.roleId : oppRoleId, wasHome ? oppRoleId : myTeam.roleId, homeScore, awayScore, overtimeLoss, notes]
+      );
+      const log = (await pool.query(`SELECT * FROM league_logged_games WHERE id = $1`, [logId])).rows[0];
+
+      const postChannel = (league.game_center_channel_id ? await interaction.guild.channels.fetch(league.game_center_channel_id).catch(() => null) : null)
+        || (league.league_chat_channel_id ? await interaction.guild.channels.fetch(league.league_chat_channel_id).catch(() => null) : null)
+        || interaction.channel;
+
+      if (!opponentOwner) {
+        // CPU / unowned opponent — nobody can confirm, so staff decides.
+        const sent = await postChannel?.send({ embeds: [buildLoggedGameEmbed(log, 'Opponent has no owner — sent to staff.')] }).catch(() => null);
+        await pool.query(`UPDATE league_logged_games SET status = 'escalated', channel_id = $2, message_id = $3 WHERE id = $1`, [logId, sent?.channelId || null, sent?.id || null]);
+        await escalateLoggedGameToStaff(interaction.guild, league, { ...log, status: 'escalated', channel_id: sent?.channelId, message_id: sent?.id }, 'opponent team has no owner to confirm');
+        await interaction.editReply({ content: `**${oppName}** has no owner, so this went to staff for approval.` });
+        return;
+      }
+
+      const deadlineTs = Math.floor(Date.now() / 1000) + LOGGED_GAME_CONFIRM_HOURS * 3600;
+      const sent = await postChannel?.send({
+        content: `<@${opponentOwner.id}> **${myTeam.name}** logged a game against you. Please **Confirm** or **Dispute** — if there's no answer by <t:${deadlineTs}:f> it goes to staff.`,
+        embeds: [buildLoggedGameEmbed(log, `Waiting on ${oppName} to confirm (until <t:${deadlineTs}:R>).`)],
+        components: buildLoggedGameButtons(logId),
+        allowedMentions: { users: [opponentOwner.id], roles: [] },
+      }).catch(() => null);
+      if (!sent) {
+        await pool.query(`DELETE FROM league_logged_games WHERE id = $1`, [logId]).catch(() => null);
+        await interaction.editReply({ content: 'I couldn\'t post the confirmation request — check my permissions in the Game Center channel.' });
+        return;
+      }
+      await pool.query(`UPDATE league_logged_games SET channel_id = $2, message_id = $3 WHERE id = $1`, [logId, sent.channelId, sent.id]);
+      await opponentOwner.send({ content: `📝 **${myTeam.name}** logged a game against your team in **${league.league_name}** — please confirm or dispute it here: ${sent.url}` }).catch(() => null);
+      await interaction.editReply({ content: `Logged. Waiting on **${oppName}** to confirm: ${sent.url}` });
+      return;
+    }
+
+    if (interaction.isButton() && (interaction.customId.startsWith('gamelog_confirm:') || interaction.customId.startsWith('gamelog_cancel:') || interaction.customId.startsWith('gamelog_dispute:'))) {
+      const [action, logId] = interaction.customId.split(':');
+      const log = (await pool.query(`SELECT * FROM league_logged_games WHERE id = $1`, [logId]).catch(() => ({ rows: [] }))).rows[0];
+      if (!log || log.status !== 'pending') { await interaction.reply({ content: 'This logged game has already been handled.', ephemeral: true }); return; }
+      const league = await getLeagueById(log.league_id);
+      if (!league) { await interaction.reply({ content: 'League not found.', ephemeral: true }); return; }
+
+      if (action === 'gamelog_cancel') {
+        if (interaction.user.id !== log.submitter_user_id) { await interaction.reply({ content: 'Only the person who logged this game can cancel it.', ephemeral: true }); return; }
+        const claimed = await pool.query(`UPDATE league_logged_games SET status = 'cancelled', decided_at = NOW(), decided_by_user_id = $2 WHERE id = $1 AND status = 'pending' RETURNING *`, [logId, interaction.user.id]);
+        if (!claimed.rows.length) { await interaction.reply({ content: 'This logged game has already been handled.', ephemeral: true }); return; }
+        await interaction.update({ content: null, embeds: [buildLoggedGameEmbed(log, 'Cancelled by the submitter.', 0x99AAB5)], components: [] });
+        return;
+      }
+
+      const canAnswer = await canActForTeam(interaction.guild, league, log.opponent_team_role_id, interaction.user.id);
+      if (!canAnswer) { await interaction.reply({ content: `Only **${log.opponent_team_name}**'s owner/GM can answer this.`, ephemeral: true }); return; }
+
+      if (action === 'gamelog_dispute') {
+        const modal = new ModalBuilder()
+          .setCustomId(`gamelog_dispute_modal:${logId}`)
+          .setTitle('Dispute Logged Game')
+          .addComponents(new ActionRowBuilder().addComponents(
+            new TextInputBuilder().setCustomId('reason').setLabel('What\'s wrong with it?').setStyle(TextInputStyle.Paragraph).setRequired(true).setMaxLength(500)
+          ));
+        await interaction.showModal(modal);
+        return;
+      }
+
+      // Confirm — atomic, so a double-click can't record it twice.
+      const claimed = await pool.query(`UPDATE league_logged_games SET status = 'confirmed' WHERE id = $1 AND status = 'pending' RETURNING *`, [logId]);
+      if (!claimed.rows.length) { await interaction.reply({ content: 'This logged game has already been handled.', ephemeral: true }); return; }
+      await interaction.deferUpdate();
+      const result = await finalizeLoggedGame(interaction.guild, league, claimed.rows[0], interaction.user.id);
+      if (!result.ok) {
+        await pool.query(`UPDATE league_logged_games SET status = 'escalated' WHERE id = $1`, [logId]).catch(() => null);
+        await escalateLoggedGameToStaff(interaction.guild, league, claimed.rows[0], `confirmed, but recording failed: ${result.message}`);
+        return;
+      }
+      await interaction.editReply({ content: null, embeds: [buildLoggedGameEmbed(claimed.rows[0], `✅ Confirmed by <@${interaction.user.id}> and recorded.`, 0x57F287)], components: [] });
+      return;
+    }
+
+    if (interaction.isModalSubmit() && interaction.customId.startsWith('gamelog_dispute_modal:')) {
+      const logId = interaction.customId.split(':')[1];
+      const reason = (interaction.fields.getTextInputValue('reason') || '').trim();
+      const claimed = await pool.query(
+        `UPDATE league_logged_games SET status = 'disputed', dispute_reason = $2 WHERE id = $1 AND status = 'pending' RETURNING *`,
+        [logId, `<@${interaction.user.id}>: ${reason}`]
+      ).catch(() => ({ rows: [] }));
+      const log = claimed.rows[0];
+      if (!log) { await interaction.reply({ content: 'This logged game has already been handled.', ephemeral: true }); return; }
+      const league = await getLeagueById(log.league_id);
+      await interaction.reply({ content: 'Dispute sent to staff.', ephemeral: true });
+      if (league) await escalateLoggedGameToStaff(interaction.guild, league, log, 'disputed by the opponent');
+      return;
+    }
+
+    if (interaction.isButton() && (interaction.customId.startsWith('gamelog_staffok:') || interaction.customId.startsWith('gamelog_staffno:'))) {
+      const [action, logId] = interaction.customId.split(':');
+      const log = (await pool.query(`SELECT * FROM league_logged_games WHERE id = $1`, [logId]).catch(() => ({ rows: [] }))).rows[0];
+      const league = log ? await getLeagueById(log.league_id) : null;
+      if (!log || !league) { await interaction.reply({ content: 'That logged game no longer exists.', ephemeral: true }); return; }
+      if (!(await userCanUseLeagueSetup(interaction, league))) { await interaction.reply({ content: 'Staff only.', ephemeral: true }); return; }
+      const newStatus = action === 'gamelog_staffok' ? 'approved' : 'rejected';
+      const claimed = await pool.query(
+        `UPDATE league_logged_games SET status = $2, decided_by_user_id = $3, decided_at = NOW() WHERE id = $1 AND status IN ('escalated','disputed','pending') RETURNING *`,
+        [logId, newStatus, interaction.user.id]
+      ).catch(() => ({ rows: [] }));
+      if (!claimed.rows.length) { await interaction.reply({ content: 'This logged game has already been handled.', ephemeral: true }); return; }
+      await interaction.deferUpdate();
+      let statusText;
+      if (newStatus === 'approved') {
+        const result = await finalizeLoggedGame(interaction.guild, league, claimed.rows[0], interaction.user.id);
+        if (!result.ok) {
+          await pool.query(`UPDATE league_logged_games SET status = 'escalated' WHERE id = $1`, [logId]).catch(() => null);
+          await interaction.followUp({ content: `Couldn't record it: ${result.message}`, ephemeral: true }).catch(() => null);
+          return;
+        }
+        statusText = `✅ Approved by <@${interaction.user.id}> and recorded.`;
+      } else {
+        statusText = `🗑️ Rejected by <@${interaction.user.id}> — not recorded.`;
+      }
+      const color = newStatus === 'approved' ? 0x57F287 : 0x99AAB5;
+      await interaction.editReply({ content: null, embeds: [buildLoggedGameEmbed(claimed.rows[0], statusText, color)], components: [] });
+      await editLoggedGameMessage(interaction.guild, claimed.rows[0], { content: null, embeds: [buildLoggedGameEmbed(claimed.rows[0], statusText, color)], components: [] });
+      const submitter = await client.users.fetch(log.submitter_user_id).catch(() => null);
+      await submitter?.send({ content: `Your logged game vs **${log.opponent_team_name}** in **${league.league_name}** was ${newStatus === 'approved' ? 'approved and recorded' : 'rejected'} by staff.` }).catch(() => null);
+      return;
+    }
+
+    // ---- 7J-BATCH2: Who's Got Next — pick team / accept / cancel ----------
+    if (interaction.isStringSelectMenu() && interaction.customId.startsWith('wgn_team:')) {
+      const league = await getLeagueById(interaction.customId.split(':')[1]);
+      if (!league) { await interaction.update({ content: 'League not found.', components: [] }); return; }
+      const team = (await getLeagueTeamRoles(league.league_id)).find(t => t.role_id === interaction.values[0]);
+      if (!team || !interaction.member.roles.cache.has(team.role_id)) { await interaction.update({ content: "You don't own that team.", components: [] }); return; }
+      await interaction.update({ content: 'Posting…', components: [] });
+      await postWhoGotNextCall(interaction, league, team, { respond: (content) => interaction.editReply({ content, components: [] }) });
+      return;
+    }
+
+    if (interaction.isButton() && interaction.customId.startsWith('wgn_cancel:')) {
+      const callId = interaction.customId.split(':')[1];
+      const call = (await pool.query(`SELECT * FROM whogotnext_calls WHERE id = $1`, [callId]).catch(() => ({ rows: [] }))).rows[0];
+      if (!call || call.status !== 'open') { await interaction.reply({ content: 'This call is no longer open.', ephemeral: true }); return; }
+      const league = await getLeagueById(call.league_id);
+      const isStaff = league ? await userCanUseLeagueSetup(interaction, league) : false;
+      if (interaction.user.id !== call.poster_user_id && !isStaff) { await interaction.reply({ content: 'Only the person who posted this can cancel it.', ephemeral: true }); return; }
+      const claimed = await pool.query(`UPDATE whogotnext_calls SET status = 'cancelled' WHERE id = $1 AND status = 'open' RETURNING *`, [callId]);
+      if (!claimed.rows.length) { await interaction.reply({ content: 'This call is no longer open.', ephemeral: true }); return; }
+      await interaction.update({ content: `~~🙋 ${call.poster_team_name} was looking for a game~~ — cancelled.`, components: [], allowedMentions: { parse: [] } });
+      return;
+    }
+
+    if (interaction.isButton() && interaction.customId.startsWith('wgn_accept:')) {
+      const callId = interaction.customId.split(':')[1];
+      await interaction.deferReply({ ephemeral: true });
+      const call = (await pool.query(`SELECT * FROM whogotnext_calls WHERE id = $1`, [callId]).catch(() => ({ rows: [] }))).rows[0];
+      if (!call || call.status !== 'open' || new Date(call.expires_at) < new Date()) { await interaction.editReply({ content: 'Too late — this call was already taken, cancelled, or expired.' }); return; }
+      const league = await getLeagueById(call.league_id);
+      if (!league) { await interaction.editReply({ content: 'League not found.' }); return; }
+      if (interaction.user.id === call.poster_user_id) { await interaction.editReply({ content: "You can't accept your own call." }); return; }
+      const member = await interaction.guild.members.fetch(interaction.user.id).catch(() => null);
+      const myTeam = member ? await getMemberTeamForLeague(member, league) : null;
+      if (!myTeam) { await interaction.editReply({ content: `You need to own a team in **${league.league_name}** to accept.` }); return; }
+      if (myTeam.roleId === call.poster_team_role_id) { await interaction.editReply({ content: "That's your own team." }); return; }
+      const blocker = await findUnreportedGameForTeams(interaction.guild.id, league.league_id, [call.poster_team_role_id, myTeam.roleId]);
+      if (blocker) { await interaction.editReply({ content: describeUnreportedBlocker(blocker, [call.poster_team_role_id, myTeam.roleId]) }); return; }
+
+      // Atomic claim — exactly one accepter, ever.
+      const claimed = await pool.query(
+        `UPDATE whogotnext_calls SET status = 'accepting', accepted_by_user_id = $2 WHERE id = $1 AND status = 'open' AND expires_at > NOW() RETURNING *`,
+        [callId, interaction.user.id]
+      ).catch(() => ({ rows: [] }));
+      if (!claimed.rows.length) { await interaction.editReply({ content: 'Too late — someone else accepted first (or it just expired).' }); return; }
+
+      await clearStaleFinalGameThreadsForTeams(interaction.guild, league.league_id, [call.poster_team_role_id, myTeam.roleId]);
+      const created = await createLeagueGameCore(interaction, league, { id: call.poster_team_role_id, name: call.poster_team_name }, { id: myTeam.roleId, name: myTeam.name }, { skipAutoSportsbook: true });
+      if (!created.ok || !created.game) {
+        await pool.query(`UPDATE whogotnext_calls SET status = 'open', accepted_by_user_id = NULL WHERE id = $1`, [callId]).catch(() => null);
+        await interaction.editReply({ content: 'Could not create the game: ' + (created.message || 'unknown error') });
+        return;
+      }
+      await pool.query(`UPDATE league_games SET home_away_provisional = TRUE WHERE id = $1`, [created.game.id]).catch(() => null);
+      const threadResult = await createGameCenterThread(interaction, league, created.game);
+      await pool.query(`UPDATE whogotnext_calls SET status = 'accepted', game_id = $2 WHERE id = $1`, [callId, created.game.id]).catch(() => null);
+      await updateGameCenterPanel(interaction.guild, league).catch(() => null);
+
+      if (threadResult.ok) {
+        const provisionalMessage = await threadResult.thread.send({
+          content: buildProvisionalHomeAwayText(created.game),
+          components: buildProvisionalHomeAwayComponents(created.game.id),
+        }).catch(() => null);
+        if (provisionalMessage) await pool.query(`UPDATE league_games SET home_away_message_id = $2 WHERE id = $1`, [created.game.id, provisionalMessage.id]).catch(() => null);
+      } else {
+        // No thread means nobody can toss/swap — lock straight away so the
+        // sportsbook line still opens.
+        await lockProvisionalHomeAway(interaction.guild, league, created.game.id, '');
+      }
+      await editWhoGotNextCallMessage(interaction.guild, call,
+        `✅ **${call.poster_team_name}** vs **${myTeam.name}** — game on!` + (threadResult.ok ? ` Matchup thread: <#${threadResult.thread.id}>` : ''));
+      await interaction.editReply({ content: threadResult.ok ? `You're on! Matchup thread: <#${threadResult.thread.id}>` : 'Game created, but the thread failed: ' + threadResult.message });
+      return;
+    }
+
+    // ---- 7J-BATCH2: provisional home/away — coin toss & swap --------------
+    if (interaction.isButton() && (interaction.customId.startsWith('wgn_toss:') || interaction.customId.startsWith('wgn_swap:') || interaction.customId.startsWith('wgn_swapok:') || interaction.customId.startsWith('wgn_swapno:'))) {
+      const [action, gameId] = interaction.customId.split(':');
+      const game = await findLeagueGameById(interaction.guild.id, gameId);
+      const league = game ? await getLeagueById(game.league_id) : null;
+      if (!game || !league) { await interaction.reply({ content: 'Could not find that game.', ephemeral: true }); return; }
+      if (!game.home_away_provisional || game.game_started_at || game.status === 'final') {
+        await interaction.reply({ content: 'Home/away is already locked for this game.', ephemeral: true });
+        return;
+      }
+      const actsHome = await canActForTeam(interaction.guild, league, game.home_team_role_id, interaction.user.id);
+      const actsAway = await canActForTeam(interaction.guild, league, game.away_team_role_id, interaction.user.id);
+      if (!actsHome && !actsAway) { await interaction.reply({ content: 'Only the two team owners can do this.', ephemeral: true }); return; }
+
+      if (action === 'wgn_toss') {
+        const homeWinsToss = Math.random() < 0.5;
+        let current = game;
+        if (!homeWinsToss) current = (await swapLeagueGameHomeAway(interaction.guild, league, gameId)) || game;
+        await interaction.reply({ content: `🪙 <@${interaction.user.id}> flipped the coin — **${current.home_team_name}** wins home! Final: ${current.away_team_name} @ **${current.home_team_name}**.` });
+        await lockProvisionalHomeAway(interaction.guild, league, gameId, '(coin toss)');
+        return;
+      }
+
+      if (action === 'wgn_swap') {
+        if (game.swap_requested_by_user_id) { await interaction.reply({ content: 'A swap request is already waiting for an answer.', ephemeral: true }); return; }
+        await pool.query(`UPDATE league_games SET swap_requested_by_user_id = $2 WHERE id = $1`, [gameId, interaction.user.id]).catch(() => null);
+        const otherRoleId = actsHome ? game.away_team_role_id : game.home_team_role_id;
+        const otherOwner = await findTeamOwnerByRoleId(interaction.guild, otherRoleId).catch(() => null);
+        await interaction.reply({
+          content: `🔁 <@${interaction.user.id}> wants to swap: **${game.home_team_name}** would be away and **${game.away_team_name}** home.` + (otherOwner ? ` <@${otherOwner.id}>, OK?` : ''),
+          components: [new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId(`wgn_swapok:${gameId}`).setLabel('Accept Swap').setEmoji('✅').setStyle(ButtonStyle.Success),
+            new ButtonBuilder().setCustomId(`wgn_swapno:${gameId}`).setLabel('Decline').setStyle(ButtonStyle.Secondary),
+          )],
+          allowedMentions: { users: otherOwner ? [otherOwner.id] : [] },
+        });
+        return;
+      }
+
+      // wgn_swapok / wgn_swapno — must be answered by the OTHER owner
+      // (unless one person genuinely runs both teams).
+      if (!game.swap_requested_by_user_id) { await interaction.reply({ content: 'There is no pending swap request.', ephemeral: true }); return; }
+      const requesterActsHome = await canActForTeam(interaction.guild, league, game.home_team_role_id, game.swap_requested_by_user_id);
+      const answererIsOtherSide = requesterActsHome ? actsAway : actsHome;
+      if (!answererIsOtherSide || (interaction.user.id === game.swap_requested_by_user_id && !(actsHome && actsAway))) {
+        await interaction.reply({ content: 'Only the other team\'s owner can answer a swap request.', ephemeral: true });
+        return;
+      }
+      if (action === 'wgn_swapno') {
+        await pool.query(`UPDATE league_games SET swap_requested_by_user_id = NULL WHERE id = $1`, [gameId]).catch(() => null);
+        await interaction.update({ content: `🔁 Swap declined by <@${interaction.user.id}> — still provisional (Coin Toss is still available).`, components: [], allowedMentions: { parse: [] } });
+        return;
+      }
+      const swapped = await swapLeagueGameHomeAway(interaction.guild, league, gameId);
+      if (!swapped) { await interaction.update({ content: 'Couldn\'t swap — the game may have started already.', components: [] }); return; }
+      await interaction.update({ content: `🔁 Swap accepted by <@${interaction.user.id}>. Final: ${swapped.away_team_name} @ **${swapped.home_team_name}**.`, components: [], allowedMentions: { parse: [] } });
+      await lockProvisionalHomeAway(interaction.guild, league, gameId, '(swap agreed)');
+      return;
+    }
+
     if (interaction.isButton() && interaction.customId.startsWith('gamecenter_panel_whogotnext:')) {
       const leagueId = interaction.customId.split(':')[1];
       const league = await getLeagueById(leagueId);
@@ -21086,20 +21686,15 @@ if (interaction.commandName === 'avatar') {
         await interaction.reply({ content: "You don't currently own a team in this league, so there's no team to signal availability for.", ephemeral: true });
         return;
       }
-      const teamNames = ownedTeams.map(t => t.role_name).join(' / ');
-
-      const chatChannelId = league?.league_chat_channel_id;
-      const chatChannel = chatChannelId ? await interaction.guild.channels.fetch(chatChannelId).catch(() => null) : null;
-      if (!chatChannel) {
-        await interaction.reply({ content: 'No League Chat Channel is configured yet — ask a commissioner to set one from the Setup Dashboard (League Chat Channel).', ephemeral: true });
+      // 7J-BATCH2: the call-out now carries an Accept button that creates
+      // the matchup automatically (see postWhoGotNextCall / wgn_accept).
+      // Someone running more than one team picks which one first.
+      if (ownedTeams.length > 1) {
+        await interaction.reply({ content: 'Which team are you looking for a game with?', components: buildTeamPickerRows(ownedTeams, `wgn_team:${league.league_id}`, 'Choose your team', 1), ephemeral: true });
         return;
       }
-
-      await chatChannel.send({
-        content: (league?.league_role_id ? `<@&${league.league_role_id}> ` : '') + `🙋 **${interaction.user.username}** (${teamNames}) is free to play right now — reply here to work out who's up, then schedule it from Game Center once you've agreed.`,
-        allowedMentions: { roles: league?.league_role_id ? [league.league_role_id] : [], users: [] },
-      });
-      await interaction.reply({ content: `🙋 Posted to <#${chatChannel.id}>.`, ephemeral: true });
+      await interaction.deferReply({ ephemeral: true });
+      await postWhoGotNextCall(interaction, league, ownedTeams[0], { respond: (content) => interaction.editReply({ content }) });
       return;
     }
 
@@ -21587,6 +22182,66 @@ if (interaction.commandName === 'avatar') {
     // 7J-NBAPLAYIN: simple toggle, no confirm needed — flipping it before
     // playoffs start has no destructive consequence, it just changes what
     // Start Playoffs will do next.
+    if (interaction.isButton() && interaction.customId.startsWith('commissioner_playoffs_toggle_style:')) {
+      const leagueId = interaction.customId.split(':')[1];
+      const league = await getLeagueById(leagueId);
+      if (!league || !(await userCanUseLeagueSetup(interaction, league))) { await interaction.reply({ content: 'You do not have permission to manage playoffs.', ephemeral: true }); return; }
+      const customSettings = await ensureLeagueCustomSettings(league).catch(() => ({}));
+      const nextStyle = customSettings.playoff_bracket_style === 'standard' ? 'sport' : 'standard';
+      await pool.query(`UPDATE league_custom_settings SET playoff_bracket_style = $2, updated_at = NOW() WHERE league_id = $1`, [leagueId, nextStyle]);
+      await logLeagueSettingChange(league, interaction.user.id, 'Playoff bracket style', customSettings.playoff_bracket_style || 'sport', nextStyle).catch(() => null);
+      const payload = await buildPlayoffsOpsPayload(interaction.guild, league);
+      await interaction.update(payload);
+      return;
+    }
+
+    if (interaction.isButton() && interaction.customId.startsWith('commissioner_playoffs_regen:')) {
+      const leagueId = interaction.customId.split(':')[1];
+      const league = await getLeagueById(leagueId);
+      if (!league || !(await userCanUseLeagueSetup(interaction, league))) { await interaction.reply({ content: 'You do not have permission to manage playoffs.', ephemeral: true }); return; }
+      await interaction.reply({
+        content: '♻️ **Regenerate Bracket?** This throws away the current Round 1 bracket (nothing has been played in it yet), deletes its series threads, and refunds any bets on its playoff lines. Playoffs go back to **not started** — check the bracket style, then press **Start Playoffs** to re-seed from the current standings.',
+        components: [new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId('commissioner_playoffs_regen_confirm:' + leagueId).setLabel('Regenerate').setEmoji('♻️').setStyle(ButtonStyle.Danger),
+          new ButtonBuilder().setCustomId('commissioner_playoffs_start_cancel:' + leagueId).setLabel('Cancel').setStyle(ButtonStyle.Secondary),
+        )],
+        ephemeral: true,
+      });
+      return;
+    }
+
+    if (interaction.isButton() && interaction.customId.startsWith('commissioner_playoffs_regen_confirm:')) {
+      const leagueId = interaction.customId.split(':')[1];
+      const league = await getLeagueById(leagueId);
+      if (!league || !(await userCanUseLeagueSetup(interaction, league))) { await interaction.reply({ content: 'You do not have permission to manage playoffs.', ephemeral: true }); return; }
+      await interaction.deferUpdate();
+      const bracketState = (await pool.query(`SELECT * FROM league_playoff_brackets WHERE league_id = $1`, [leagueId]).catch(() => ({ rows: [] }))).rows[0];
+      if (!isPlayoffBracketUnplayed(bracketState)) {
+        await interaction.editReply({ content: 'This bracket already has results recorded, so it can no longer be regenerated.', components: [buildPlayoffsOpsBackRow(leagueId)] });
+        return;
+      }
+      for (const series of bracketState.bracket[0] || []) {
+        if (!series.thread_id) continue;
+        const thread = await interaction.guild.channels.fetch(series.thread_id).catch(() => null);
+        if (thread) await thread.delete('GG Sports: playoff bracket regenerated').catch(() => null);
+      }
+      const lines = await pool.query(
+        `SELECT * FROM sportsbook_games WHERE guild_id = $1 AND league_id = $2 AND source = 'playoffs' AND status = 'open'`,
+        [interaction.guild.id, leagueId]
+      ).catch(() => ({ rows: [] }));
+      for (const line of lines.rows || []) {
+        await refundSportsbookGameBets(interaction.guild, line, interaction.user.id, 'Playoff bracket regenerated — bets refunded').catch(() => null);
+      }
+      await pool.query(
+        `UPDATE league_playoff_brackets SET bracket = '[]'::jsonb, current_round = 0, status = 'not_started', champion_team = NULL, updated_at = NOW() WHERE league_id = $1`,
+        [leagueId]
+      );
+      await logLeagueSettingChange(league, interaction.user.id, 'Playoff bracket', 'Round 1 generated', 'Regenerated (reset to not started)').catch(() => null);
+      const payload = await buildPlayoffsOpsPayload(interaction.guild, league);
+      await interaction.editReply({ content: `♻️ Bracket cleared (${lines.rows.length} playoff line(s) refunded). Check the bracket style below, then press **Start Playoffs**.`, ...payload });
+      return;
+    }
+
     if (interaction.isButton() && interaction.customId.startsWith('commissioner_playoffs_toggle_playin:')) {
       const leagueId = interaction.customId.split(':')[1];
       const league = await getLeagueById(leagueId);
@@ -21607,12 +22262,17 @@ if (interaction.commandName === 'avatar') {
       const currentRound = Number(customSettings.current_round || 0);
       const seasonComplete = !schedule.length || currentRound >= schedule.length;
       const remainingGames = Math.max(0, schedule.length - currentRound);
-      const playInNote = (getPlayoffFormatKey(league) === 'nba' && customSettings.play_in_enabled)
+      const effectiveKey = getEffectivePlayoffFormatKey(league, customSettings);
+      const playInNote = (effectiveKey === 'nba' && customSettings.play_in_enabled)
         ? ' The Play-In Tournament is enabled — seeds 7-10 in each conference will play in first to decide the final two bracket spots.'
         : '';
-      const warning = seasonComplete
+      // 7J-PLAYOFFSTYLE: say up front which format is about to be used.
+      const formatNote = (customSettings.playoff_bracket_style === 'standard' || effectiveKey === 'generic')
+        ? `\n**Format:** Standard seeding — **${Number(league.playoff_team_count || 8)} playoff teams** total (split evenly across conferences), seeded 1v8, 2v7, 3v6, 4v5. Change the count under Playoff Teams if that's not right.`
+        : `\n**Format:** real **${effectiveKey.toUpperCase()}** playoff format. Switch to Standard 1v8 with the 🧩 button if you'd rather.`;
+      const warning = (seasonComplete
         ? `This will seed and start the playoff bracket from the final regular-season standings.${playInNote} This locks in the bracket — continue?`
-        : `**The regular season isn't finished yet** — ${remainingGames} game(s) are still left on the schedule. Starting playoffs now will end the regular season immediately: those remaining games will never be played, and the bracket will be seeded from the standings as they stand right now, not the final record.${playInNote} This can't be undone. Continue anyway?`;
+        : `**The regular season isn't finished yet** — ${remainingGames} game(s) are still left on the schedule. Starting playoffs now will end the regular season immediately: those remaining games will never be played, and the bracket will be seeded from the standings as they stand right now, not the final record.${playInNote} This can't be undone. Continue anyway?`) + formatNote;
       await interaction.reply({
         content: warning,
         components: [new ActionRowBuilder().addComponents(
@@ -21852,7 +22512,7 @@ if (interaction.commandName === 'avatar') {
       await interaction.deferUpdate();
       const customSettings = await ensureLeagueCustomSettings(league).catch(() => ({}));
       const seriesLengths = Array.isArray(customSettings.playoff_series_lengths) && customSettings.playoff_series_lengths.length ? customSettings.playoff_series_lengths : [1];
-      const playoffFormatKey = getPlayoffFormatKey(league);
+      const playoffFormatKey = getEffectivePlayoffFormatKey(league, customSettings);
 
       // 7J-PLAYOFFTHREADCLEANUP: per Hxxdie — starting playoffs used to
       // leave the final regular-season round's game threads sitting there
@@ -21872,7 +22532,7 @@ if (interaction.commandName === 'avatar') {
       // conference (not the normal top-8), and a frozen snapshot of seeds
       // 1-6 so the real bracket can be built correctly once the play-in
       // resolves seeds 7-8 (see buildNbaMainBracketFromPlayIn).
-      if (playoffFormatKey === 'nba' && customSettings.play_in_enabled) {
+      if (playoffFormatKey === 'nba' && customSettings.play_in_enabled) { // effective key: 'generic' when Standard style is on
         const standingsRows = await getStandingsRows(interaction.guild.id, leagueId).catch(() => []);
         const seededTeams = await selectTopRecordPlayoffTeams(interaction.guild.id, league, standingsRows, 10).catch(() => []);
         if (seededTeams.length < 4) {
@@ -21915,7 +22575,11 @@ if (interaction.commandName === 'avatar') {
       // with .thread_id) BEFORE the bracket is inserted, so the thread ids
       // are captured in the very first write rather than needing a second
       // round-trip to attach them after the fact.
-      await createPlayoffSeriesThreads(interaction.guild, league, firstRound, 1).catch(err => console.error('[Playoffs] Round 1 thread creation failed:', err?.message || err));
+      const threadResult = await createPlayoffSeriesThreads(interaction.guild, league, firstRound, 1).catch(err => { console.error('[Playoffs] Round 1 thread creation failed:', err?.message || err); return null; });
+      const playableSeries = firstRound.filter(s => !s.bye && s.teamB).length;
+      const threadWarning = (!threadResult || threadResult.created < playableSeries)
+        ? `\n⚠️ Only ${threadResult?.created || 0} of ${playableSeries} series threads could be created${threadResult?.reason ? ` — ${threadResult.reason}` : ' — check my permissions in the Game Center channel (View Channel, Create Private Threads, Send Messages in Threads)'}.`
+        : '';
       const bracket = [firstRound];
       await pool.query(
         `INSERT INTO league_playoff_brackets (league_id, bracket, current_round, status, champion_team, updated_at)
@@ -21926,7 +22590,7 @@ if (interaction.commandName === 'avatar') {
       await refreshPlayoffBracketPanel(interaction.guild, league).catch(() => null);
       await autoPostPlayoffBracketPanel(interaction.guild, league).catch(() => null);
       const payload = await buildPlayoffsOpsPayload(interaction.guild, league);
-      await interaction.editReply({ content: 'Playoffs started — Round 1 bracket generated.', ...payload });
+      await interaction.editReply({ content: 'Playoffs started — Round 1 bracket generated.' + threadWarning, ...payload });
       return;
     }
 
@@ -36680,13 +37344,23 @@ async function resetSportsbookForLeagueGame(guild, leagueGame, issuedByUserId, r
   let refundedCount = 0;
   let refundedAmount = 0;
 
+  // 7J-RESETVOIDBETS: a reset voids the game's bets, so every bettor should
+  // end up exactly where they'd be if they'd never bet. Previously: losing
+  // bets were marked 'refunded' without ever getting their stake back, and
+  // winners had their ENTIRE payout removed (stake included) — so a reset
+  // cost every bettor their stake. Now: open/lost bets get the stake back;
+  // winners keep their stake and only the net winnings are clawed back
+  // (best-effort — removeCurrency refuses to go below zero).
   for (const bet of bets.rows) {
-    if (bet.status === 'open') {
-      await addCurrency(guild.id, bet.user_id, Number(bet.amount), 'sportsbook_reset_refund', reason, issuedByUserId);
-      refundedAmount += Number(bet.amount);
+    const stake = Number(bet.amount) || 0;
+    if (bet.status === 'open' || bet.status === 'lost') {
+      await addCurrency(guild.id, bet.user_id, stake, 'sportsbook_reset_refund', reason, issuedByUserId);
+      refundedAmount += stake;
     } else if (bet.status === 'won') {
-      // Best-effort reversal: remove the payout that was previously paid.
-      await removeCurrency(guild.id, bet.user_id, Number(bet.potential_payout), 'sportsbook_reset_reversal', reason, issuedByUserId).catch(() => null);
+      const netWinnings = Math.max(0, Number(bet.potential_payout || 0) - stake);
+      if (netWinnings > 0) {
+        await removeCurrency(guild.id, bet.user_id, netWinnings, 'sportsbook_reset_reversal', reason, issuedByUserId).catch(() => null);
+      }
     }
 
     await pool.query(
@@ -36704,21 +37378,41 @@ async function resetSportsbookForLeagueGame(guild, leagueGame, issuedByUserId, r
     [sportsbookGame.id]
   );
 
-  await pool.query(
-    `UPDATE sportsbook_parlay_legs
-     SET status = 'open'
-     WHERE sportsbook_game_id = $1`,
+  // 7J-RESETPARLAYDOUBLEPAY: this used to reopen EVERY parlay with a leg on
+  // this game — including ones already paid out, which would then pay a
+  // second time when the replayed game settled. Now per parlay:
+  //   won      -> net winnings clawed back (best-effort), reopened at full odds
+  //   lost     -> reopened only if THIS leg was what lost it
+  //   refunded -> left alone
+  //   open     -> leg simply goes back to open
+  const affectedParlays = await pool.query(
+    `SELECT DISTINCT p.* FROM sportsbook_parlays p
+     JOIN sportsbook_parlay_legs l ON l.parlay_id = p.id
+     WHERE l.sportsbook_game_id = $1 AND l.status <> 'void'`,
     [sportsbookGame.id]
-  ).catch(() => null);
-
-  await pool.query(
-    `UPDATE sportsbook_parlays
-     SET status = 'open', settled_at = NULL
-     WHERE id IN (
-       SELECT parlay_id FROM sportsbook_parlay_legs WHERE sportsbook_game_id = $1
-     )`,
-    [sportsbookGame.id]
-  ).catch(() => null);
+  ).catch(() => ({ rows: [] }));
+  for (const parlay of affectedParlays.rows || []) {
+    if (parlay.status === 'refunded') continue;
+    const legs = (await pool.query(`SELECT * FROM sportsbook_parlay_legs WHERE parlay_id = $1`, [parlay.id]).catch(() => ({ rows: [] }))).rows || [];
+    const otherLegLost = legs.some(l => l.sportsbook_game_id !== sportsbookGame.id && l.status === 'lost');
+    if (parlay.status === 'lost' && otherLegLost) continue;
+    if (parlay.status === 'won') {
+      const netWinnings = Math.max(0, Number(parlay.potential_payout || 0) - Number(parlay.amount || 0));
+      if (netWinnings > 0) {
+        await removeCurrency(guild.id, parlay.user_id, netWinnings, 'sportsbook_reset_reversal', reason + ' (parlay reopened)', issuedByUserId).catch(() => null);
+      }
+    }
+    await pool.query(
+      `UPDATE sportsbook_parlay_legs SET status = 'open' WHERE parlay_id = $1 AND sportsbook_game_id = $2 AND status <> 'void'`,
+      [parlay.id, sportsbookGame.id]
+    ).catch(() => null);
+    const liveOdds = legs.filter(l => l.status !== 'void').map(l => l.odds);
+    const grossPayout = calculateParlayPayout(parlay.amount, liveOdds).payout;
+    await pool.query(
+      `UPDATE sportsbook_parlays SET status = 'open', settled_at = NULL, potential_payout = $2 WHERE id = $1`,
+      [parlay.id, grossPayout]
+    ).catch(() => null);
+  }
 
   await updateSportsbookPanel(guild).catch(() => null);
 
@@ -36877,7 +37571,7 @@ async function deleteLeagueGameThreadsForWeekSilent(guild, league, weekLabel) {
 // this logic instead of duplicating anything that touches standings, currency,
 // or sportsbook settlement.
 
-async function createLeagueGameCore(interaction, activeLeague, home, away, { scheduledFor = null, weekLabel = null } = {}) {
+async function createLeagueGameCore(interaction, activeLeague, home, away, { scheduledFor = null, weekLabel = null, skipAutoSportsbook = false } = {}) {
   if (home.id === away.id) {
     return { ok: false, message: 'Home and away teams must be different.' };
   }
@@ -36949,7 +37643,10 @@ async function createLeagueGameCore(interaction, activeLeague, home, away, { sch
   const createdGameResult = await pool.query(`SELECT * FROM league_games WHERE id = $1 LIMIT 1`, [gameId]);
   const game = createdGameResult.rows[0] || null;
 
-  if (game) {
+  // 7J-BATCH2: skipAutoSportsbook — logged/recorded games are already over
+  // (nothing to bet on), and Who's Got Next games hold their line until
+  // home/away is settled (lockProvisionalHomeAway opens it then).
+  if (game && !skipAutoSportsbook) {
     await createAutoSportsbookForLeagueGame(interaction, game, activeLeague)
       .catch(error => console.error('Auto sportsbook creation failed:', error));
   }
@@ -37683,6 +38380,462 @@ async function getOpenLeagueGames(guildId, leagueId, limit = 15) {
   return result.rows;
 }
 
+// ---------------------------------------------------------------------------
+// 7J-BATCH2 (Session 54): per Hxxdie — the live non-Madden open-schedule
+// season's biggest problem was games being played and never recorded (no
+// game created, or created and never reported), and staff having no clean
+// way to backtrack. This block holds the shared pieces for:
+//   - Results list (played games + staff view of open/unreported games)
+//   - Log a Played Game (owner logs it, opponent confirms; 24h -> staff)
+//   - Record Missed Result (staff, no confirmation needed)
+//   - Who's Got Next -> Accept (auto-creates the matchup, provisional
+//     home/away settled by Coin Toss or a confirmed Swap)
+// ---------------------------------------------------------------------------
+const WHOGOTNEXT_CALL_TTL_MINUTES = 30;
+const LOGGED_GAME_CONFIRM_HOURS = 24;
+const PROVISIONAL_HOME_AWAY_AUTOLOCK_MINUTES = 10;
+const LEAGUE_RESULTS_PAGE_SIZE = 10;
+
+// Minimal stand-in for code paths that only ever read interaction.guild and
+// interaction.user.id (createLeagueGameCore, reportLeagueGameCore,
+// createAutoSportsbookForLeagueGame, createGameCenterThread) — lets the
+// background sweep and confirm flows reuse them without a real interaction.
+function makeLeagueActorContext(guild, userId) {
+  return { guild, user: { id: String(userId || client.user?.id || 'system') } };
+}
+
+async function findUnreportedGameForTeams(guildId, leagueId, roleIds) {
+  const ids = (roleIds || []).filter(Boolean);
+  if (!ids.length) return null;
+  const result = await pool.query(
+    `SELECT * FROM league_games
+     WHERE guild_id = $1 AND league_id = $2 AND status != 'final' AND archived_at IS NULL
+       AND (home_team_role_id = ANY($3::text[]) OR away_team_role_id = ANY($3::text[]))
+     ORDER BY created_at ASC LIMIT 1`,
+    [guildId, leagueId, ids]
+  ).catch(() => ({ rows: [] }));
+  return result.rows[0] || null;
+}
+
+// Same cleanup the Game Center "Add Game" flow does (7J-OPENGAMECLEANUP):
+// any already-reported game thread still lingering for either team is done
+// — delete the Discord thread only, never the game row.
+async function clearStaleFinalGameThreadsForTeams(guild, leagueId, roleIds) {
+  const ids = (roleIds || []).filter(Boolean);
+  if (!ids.length) return;
+  const stale = await pool.query(
+    `SELECT id, thread_id FROM league_games
+     WHERE guild_id = $1 AND league_id = $2 AND status = 'final' AND thread_id IS NOT NULL
+       AND (home_team_role_id = ANY($3::text[]) OR away_team_role_id = ANY($3::text[]))`,
+    [guild.id, leagueId, ids]
+  ).catch(() => ({ rows: [] }));
+  for (const row of stale.rows || []) {
+    const thread = await guild.channels.fetch(row.thread_id).catch(() => null);
+    if (thread) await thread.delete('GG Sports: team started a new game, prior reported game thread cleared').catch(() => null);
+    await pool.query(`UPDATE league_games SET thread_id = NULL WHERE id = $1`, [row.id]).catch(() => null);
+  }
+}
+
+function describeUnreportedBlocker(blocker, roleIds) {
+  const blockedName = roleIds.includes(blocker.home_team_role_id) ? blocker.home_team_name : blocker.away_team_name;
+  const where = blocker.thread_id ? ` (<#${blocker.thread_id}>)` : '';
+  return `**${blockedName}** still has an unreported game — **${blocker.away_team_name} @ ${blocker.home_team_name}**${where}. Report that score first.`;
+}
+
+function buildTeamPickerRows(teams, customIdPrefix, placeholder = 'Choose a team', maxRows = 4) {
+  const rows = [];
+  for (let i = 0; i < teams.length && rows.length < maxRows; i += 25) {
+    const chunk = teams.slice(i, i + 25);
+    rows.push(new ActionRowBuilder().addComponents(
+      new StringSelectMenuBuilder()
+        .setCustomId(`${customIdPrefix}:${rows.length}`)
+        .setPlaceholder(teams.length > 25 ? `${placeholder} (${i + 1}-${i + chunk.length})` : placeholder)
+        .addOptions(chunk.map(t => ({ label: String(t.role_name).slice(0, 100), value: t.role_id })))
+    ));
+  }
+  return rows;
+}
+
+function parseYesNo(value) {
+  return /^y(es)?$/i.test(String(value || '').trim());
+}
+
+// One shared path for "this game was played, record it": creates the
+// league_games row with NO sportsbook line (nobody could have bet on a game
+// that's already over) and NO thread, then runs it through the exact same
+// reportLeagueGameCore every normal Report Score goes through — standings,
+// OTL, payouts, wagers, news, panels. If the report itself is rejected (tie
+// not allowed, sudden-death margin, etc.) the just-created row is removed so
+// nothing half-recorded is left behind.
+async function recordCompletedLeagueGame(guild, league, { homeRoleId, homeName, awayRoleId, awayName, homeScore, awayScore, overtimeLoss = false, actorUserId }) {
+  const ctx = makeLeagueActorContext(guild, actorUserId);
+  const created = await createLeagueGameCore(ctx, league, { id: homeRoleId, name: homeName }, { id: awayRoleId, name: awayName }, { skipAutoSportsbook: true });
+  if (!created.ok || !created.game) return { ok: false, message: created.message || 'Could not create the game record.' };
+  const report = await reportLeagueGameCore(ctx, created.game, homeScore, awayScore, overtimeLoss);
+  if (!report.ok) {
+    await pool.query(`DELETE FROM league_games WHERE id = $1 AND status != 'final'`, [created.game.id]).catch(() => null);
+    return { ok: false, message: report.message };
+  }
+  await updateGameCenterPanel(guild, league).catch(() => null);
+  return { ok: true, game: created.game, message: report.message };
+}
+
+// Pre-checks that mirror reportLeagueGameCore's own rejections, so a logged
+// game fails at submit time instead of after the opponent has confirmed it.
+async function validateLoggedScore(league, homeScore, awayScore, overtimeLoss) {
+  const customSettings = await ensureLeagueCustomSettings(league).catch(() => ({}));
+  if (homeScore === awayScore && !customSettings.ties_allowed) {
+    return 'This league doesn\'t allow ties — enter the real final score.';
+  }
+  if (homeScore !== awayScore && overtimeLoss && customSettings.otl_allowed && customSettings.sudden_death_ot && Math.abs(homeScore - awayScore) !== 1) {
+    return 'This league uses Sudden Death OT, so an overtime/shootout game can only finish with a 1-goal margin.';
+  }
+  return null;
+}
+
+// ---- Results list ---------------------------------------------------------
+function formatLeagueResultLine(row) {
+  const ts = row.updated_at ? Math.floor(new Date(row.updated_at).getTime() / 1000) : null;
+  const when = ts ? `<t:${ts}:d>` : '';
+  const id = '`' + shortGameId(row.id) + '`';
+  const reporter = row.reported_by_user_id ? ` • by <@${row.reported_by_user_id}>` : '';
+  if (row.home_score === null && row.away_score === null) {
+    const winner = row.winner_team_role_id === row.home_team_role_id ? row.home_team_name : row.away_team_name;
+    const loser = row.winner_team_role_id === row.home_team_role_id ? row.away_team_name : row.home_team_name;
+    return `${when} 🔨 **${winner}** awarded win over ${loser} (staff)${reporter} • ${id}`;
+  }
+  const awayWon = row.winner_team_role_id === row.away_team_role_id;
+  const homeWon = row.winner_team_role_id === row.home_team_role_id;
+  const away = awayWon ? `**${row.away_team_name} ${row.away_score}**` : `${row.away_team_name} ${row.away_score}`;
+  const home = homeWon ? `**${row.home_team_name} ${row.home_score}**` : `${row.home_team_name} ${row.home_score}`;
+  const ot = row.loser_otl ? ' (OT)' : '';
+  return `${when} ${away} @ ${home}${ot}${reporter} • ${id}`;
+}
+
+async function buildLeagueResultsPayload(guild, league, { teamRoleId = 'all', page = 0, isStaff = false } = {}) {
+  const params = [guild.id, league.league_id];
+  let teamFilter = '';
+  if (teamRoleId && teamRoleId !== 'all') {
+    params.push(teamRoleId);
+    teamFilter = ' AND (home_team_role_id = $3 OR away_team_role_id = $3)';
+  }
+  const countResult = await pool.query(
+    `SELECT COUNT(*)::int AS n FROM league_games WHERE guild_id = $1 AND league_id = $2 AND status = 'final' AND archived_at IS NULL${teamFilter}`,
+    params
+  ).catch(() => ({ rows: [{ n: 0 }] }));
+  const total = Number(countResult.rows[0]?.n || 0);
+  const totalPages = Math.max(1, Math.ceil(total / LEAGUE_RESULTS_PAGE_SIZE));
+  const safePage = Math.min(Math.max(0, Number(page) || 0), totalPages - 1);
+  const rowsResult = await pool.query(
+    `SELECT * FROM league_games WHERE guild_id = $1 AND league_id = $2 AND status = 'final' AND archived_at IS NULL${teamFilter}
+     ORDER BY updated_at DESC LIMIT ${LEAGUE_RESULTS_PAGE_SIZE} OFFSET ${safePage * LEAGUE_RESULTS_PAGE_SIZE}`,
+    params
+  ).catch(() => ({ rows: [] }));
+
+  const teams = await getLeagueTeamRoles(league.league_id).catch(() => []);
+  const teamName = teamRoleId && teamRoleId !== 'all' ? (teams.find(t => t.role_id === teamRoleId)?.role_name || 'Team') : null;
+  const embed = new EmbedBuilder()
+    .setTitle(`📋 ${league.league_name} • Results${teamName ? ' • ' + teamName : ''}`)
+    .setColor(0x5865F2)
+    .setDescription(rowsResult.rows.length ? rowsResult.rows.map(formatLeagueResultLine).join('\n').slice(0, 4096) : (teamName ? `No reported games for **${teamName}** this season yet.` : 'No reported games this season yet.'))
+    .setFooter({ text: `GG Sports • Results • ${total} game(s) • Page ${safePage + 1}/${totalPages} • Winner in bold • ID = game id for staff` })
+    .setTimestamp();
+
+  const teamKey = teamRoleId && teamRoleId !== 'all' ? teamRoleId : 'all';
+  const components = [];
+  // Team filter: "All teams" + up to 24 teams in the first menu, the rest
+  // spill into a second (Discord caps a select at 25 options).
+  const firstChunk = teams.slice(0, 24);
+  components.push(new ActionRowBuilder().addComponents(
+    new StringSelectMenuBuilder()
+      .setCustomId(`results_team:${league.league_id}:0`)
+      .setPlaceholder(teamName ? `Filtered: ${teamName}`.slice(0, 150) : 'Filter by team…')
+      .addOptions([{ label: 'All teams', value: 'all', default: teamKey === 'all' }, ...firstChunk.map(t => ({ label: String(t.role_name).slice(0, 100), value: t.role_id, default: t.role_id === teamKey }))])
+  ));
+  if (teams.length > 24) {
+    components.push(new ActionRowBuilder().addComponents(
+      new StringSelectMenuBuilder()
+        .setCustomId(`results_team:${league.league_id}:1`)
+        .setPlaceholder('More teams…')
+        .addOptions(teams.slice(24, 49).map(t => ({ label: String(t.role_name).slice(0, 100), value: t.role_id, default: t.role_id === teamKey })))
+    ));
+  }
+  const navRow = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId(`results_page:${league.league_id}:${teamKey}:${safePage - 1}`).setLabel('Previous').setEmoji('⬅️').setStyle(ButtonStyle.Secondary).setDisabled(safePage <= 0),
+    new ButtonBuilder().setCustomId(`results_page:${league.league_id}:${teamKey}:${safePage + 1}`).setLabel('Next').setEmoji('➡️').setStyle(ButtonStyle.Secondary).setDisabled(safePage >= totalPages - 1),
+  );
+  if (isStaff) {
+    navRow.addComponents(new ButtonBuilder().setCustomId(`results_open:${league.league_id}`).setLabel('Open / Unreported (Staff)').setEmoji('🕵️').setStyle(ButtonStyle.Primary));
+  }
+  components.push(navRow);
+  return { embeds: [embed], components };
+}
+
+async function buildLeagueOpenGamesStaffEmbed(guild, league) {
+  const open = await pool.query(
+    `SELECT * FROM league_games WHERE guild_id = $1 AND league_id = $2 AND status != 'final' AND archived_at IS NULL ORDER BY created_at ASC LIMIT 30`,
+    [guild.id, league.league_id]
+  ).catch(() => ({ rows: [] }));
+  const logged = await pool.query(
+    `SELECT * FROM league_logged_games WHERE guild_id = $1 AND league_id = $2 AND status IN ('pending','escalated','disputed') ORDER BY created_at ASC LIMIT 15`,
+    [guild.id, league.league_id]
+  ).catch(() => ({ rows: [] }));
+  const lines = [];
+  for (const g of open.rows || []) {
+    const created = g.created_at ? `<t:${Math.floor(new Date(g.created_at).getTime() / 1000)}:R>` : '';
+    const started = g.game_started_at ? ` • ▶️ started <t:${Math.floor(new Date(g.game_started_at).getTime() / 1000)}:R>` : '';
+    const thread = g.thread_id ? ` • <#${g.thread_id}>` : ' • no thread';
+    lines.push(`• **${g.away_team_name} @ ${g.home_team_name}** — created ${created}${started}${thread} • \`${shortGameId(g.id)}\``);
+  }
+  const loggedLines = (logged.rows || []).map(l => {
+    const created = `<t:${Math.floor(new Date(l.created_at).getTime() / 1000)}:R>`;
+    const label = l.status === 'pending' ? 'waiting on opponent' : l.status === 'disputed' ? 'DISPUTED — needs staff' : 'needs staff';
+    return `• **${l.submitter_team_name}** logged vs **${l.opponent_team_name}** ${created} — ${label}`;
+  });
+  return new EmbedBuilder()
+    .setTitle(`🕵️ ${league.league_name} • Open & Unreported`)
+    .setColor(0xFEE75C)
+    .setDescription([
+      lines.length ? `**Games created but not reported (${lines.length})**\n${lines.join('\n')}` : '**Games created but not reported:** none 🎉',
+      loggedLines.length ? `\n**Logged games awaiting confirmation (${loggedLines.length})**\n${loggedLines.join('\n')}` : '',
+    ].join('\n').slice(0, 4096))
+    .setFooter({ text: 'GG Sports • Staff view • Delete/Reset/Force Win from each game thread' })
+    .setTimestamp();
+}
+
+// ---- Log a Played Game ------------------------------------------------------
+function buildLoggedGameEmbed(log, statusText, color = 0xFEE75C) {
+  const homeIsSubmitter = log.home_team_role_id === log.submitter_team_role_id;
+  const homeName = homeIsSubmitter ? log.submitter_team_name : log.opponent_team_name;
+  const awayName = homeIsSubmitter ? log.opponent_team_name : log.submitter_team_name;
+  const embed = new EmbedBuilder()
+    .setTitle('📝 Logged Game')
+    .setColor(color)
+    .setDescription(`**${awayName} ${log.away_score} @ ${homeName} ${log.home_score}**${log.overtime_loss ? ' (OT/SO)' : ''}\nLogged by <@${log.submitter_user_id}> (${log.submitter_team_name})`)
+    .addFields({ name: 'Status', value: statusText })
+    .setFooter({ text: 'GG Sports • Log a Played Game' })
+    .setTimestamp();
+  if (log.notes) embed.addFields({ name: 'Notes', value: String(log.notes).slice(0, 1024) });
+  if (log.dispute_reason) embed.addFields({ name: 'Dispute', value: String(log.dispute_reason).slice(0, 1024) });
+  return embed;
+}
+
+function buildLoggedGameButtons(logId) {
+  return [new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId(`gamelog_confirm:${logId}`).setLabel('Confirm').setEmoji('✅').setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId(`gamelog_dispute:${logId}`).setLabel('Dispute').setEmoji('⚠️').setStyle(ButtonStyle.Danger),
+    new ButtonBuilder().setCustomId(`gamelog_cancel:${logId}`).setLabel('Cancel (submitter)').setStyle(ButtonStyle.Secondary),
+  )];
+}
+
+async function editLoggedGameMessage(guild, log, payload) {
+  if (!log.channel_id || !log.message_id) return;
+  const channel = await guild.channels.fetch(log.channel_id).catch(() => null);
+  const message = channel ? await channel.messages.fetch(log.message_id).catch(() => null) : null;
+  if (message) await message.edit(payload).catch(() => null);
+}
+
+async function finalizeLoggedGame(guild, league, log, actorUserId) {
+  const homeIsSubmitter = log.home_team_role_id === log.submitter_team_role_id;
+  const result = await recordCompletedLeagueGame(guild, league, {
+    homeRoleId: log.home_team_role_id,
+    homeName: homeIsSubmitter ? log.submitter_team_name : log.opponent_team_name,
+    awayRoleId: log.away_team_role_id,
+    awayName: homeIsSubmitter ? log.opponent_team_name : log.submitter_team_name,
+    homeScore: Number(log.home_score),
+    awayScore: Number(log.away_score),
+    overtimeLoss: Boolean(log.overtime_loss),
+    actorUserId: log.submitter_user_id,
+  });
+  if (result.ok) {
+    await pool.query(`UPDATE league_logged_games SET league_game_id = $2, decided_by_user_id = $3, decided_at = NOW() WHERE id = $1`, [log.id, result.game.id, actorUserId]).catch(() => null);
+  }
+  return result;
+}
+
+async function escalateLoggedGameToStaff(guild, league, log, reasonText) {
+  const channel = league?.staff_channel_id ? await guild.channels.fetch(league.staff_channel_id).catch(() => null) : null;
+  const embed = buildLoggedGameEmbed(log, `Sent to staff — ${reasonText}`, 0xED4245);
+  let staffMessageId = null;
+  if (channel?.isTextBased?.()) {
+    const sent = await channel.send({
+      content: league.staff_role_id ? `<@&${league.staff_role_id}> a logged game needs a decision.` : 'A logged game needs a staff decision.',
+      embeds: [embed],
+      components: [new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`gamelog_staffok:${log.id}`).setLabel('Approve & Record').setEmoji('✅').setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId(`gamelog_staffno:${log.id}`).setLabel('Reject').setEmoji('🗑️').setStyle(ButtonStyle.Danger),
+      )],
+      allowedMentions: { roles: league.staff_role_id ? [league.staff_role_id] : [] },
+    }).catch(() => null);
+    staffMessageId = sent?.id || null;
+  } else {
+    console.warn('[7J-BATCH2] No staff channel for league', league?.league_id, '— logged game escalation only visible via Results → Open / Unreported.');
+  }
+  await pool.query(`UPDATE league_logged_games SET staff_message_id = COALESCE($2, staff_message_id) WHERE id = $1`, [log.id, staffMessageId]).catch(() => null);
+  await editLoggedGameMessage(guild, log, { embeds: [embed], components: [] });
+}
+
+// ---- Who's Got Next / provisional home-away -------------------------------
+function buildWhoGotNextCallComponents(callId, disabled = false) {
+  return [new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId(`wgn_accept:${callId}`).setLabel('Accept — I\'ll play').setEmoji('✅').setStyle(ButtonStyle.Success).setDisabled(disabled),
+    new ButtonBuilder().setCustomId(`wgn_cancel:${callId}`).setLabel('Cancel').setStyle(ButtonStyle.Secondary).setDisabled(disabled),
+  )];
+}
+
+async function editWhoGotNextCallMessage(guild, call, content) {
+  if (!call.channel_id || !call.message_id) return;
+  const channel = await guild.channels.fetch(call.channel_id).catch(() => null);
+  const message = channel ? await channel.messages.fetch(call.message_id).catch(() => null) : null;
+  if (message) await message.edit({ content, components: [], allowedMentions: { parse: [] } }).catch(() => null);
+}
+
+async function postWhoGotNextCall(interaction, league, team, { respond }) {
+  const blocker = await findUnreportedGameForTeams(interaction.guild.id, league.league_id, [team.role_id]);
+  if (blocker) { await respond(describeUnreportedBlocker(blocker, [team.role_id]) + ' Then you can call next.'); return; }
+
+  const chatChannel = league?.league_chat_channel_id ? await interaction.guild.channels.fetch(league.league_chat_channel_id).catch(() => null) : null;
+  if (!chatChannel) { await respond('No League Chat Channel is configured yet — ask a commissioner to set one from the Setup Dashboard (League Chat Channel).'); return; }
+
+  // One live call per person per league — a new one replaces the old.
+  const previous = await pool.query(
+    `UPDATE whogotnext_calls SET status = 'cancelled' WHERE guild_id = $1 AND league_id = $2 AND poster_user_id = $3 AND status = 'open' RETURNING *`,
+    [interaction.guild.id, league.league_id, interaction.user.id]
+  ).catch(() => ({ rows: [] }));
+  for (const old of previous.rows || []) {
+    await editWhoGotNextCallMessage(interaction.guild, old, `~~🙋 ${old.poster_team_name} was looking for a game~~ — replaced by a newer call.`);
+  }
+
+  const callId = randomUUID();
+  const expiresAt = new Date(Date.now() + WHOGOTNEXT_CALL_TTL_MINUTES * 60 * 1000);
+  await pool.query(
+    `INSERT INTO whogotnext_calls (id, guild_id, league_id, poster_user_id, poster_team_role_id, poster_team_name, channel_id, status, expires_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, 'open', $8)`,
+    [callId, interaction.guild.id, league.league_id, interaction.user.id, team.role_id, team.role_name, chatChannel.id, expiresAt]
+  );
+  const expiresTs = Math.floor(expiresAt.getTime() / 1000);
+  const sent = await chatChannel.send({
+    content: (league?.league_role_id ? `<@&${league.league_role_id}> ` : '') + `🙋 **${interaction.user.username}** (${team.role_name}) is free to play right now! First team owner to press **Accept** gets the game — a matchup thread opens automatically. Expires <t:${expiresTs}:R>.`,
+    components: buildWhoGotNextCallComponents(callId),
+    allowedMentions: { roles: league?.league_role_id ? [league.league_role_id] : [], users: [] },
+  }).catch(() => null);
+  if (!sent) {
+    await pool.query(`DELETE FROM whogotnext_calls WHERE id = $1`, [callId]).catch(() => null);
+    await respond(`I couldn't post in <#${chatChannel.id}> — check my permissions there.`);
+    return;
+  }
+  await pool.query(`UPDATE whogotnext_calls SET message_id = $2 WHERE id = $1`, [callId, sent.id]).catch(() => null);
+  await respond(`🙋 Posted to <#${chatChannel.id}>. It stays open for ${WHOGOTNEXT_CALL_TTL_MINUTES} minutes.`);
+}
+
+function buildProvisionalHomeAwayComponents(gameId, disabled = false) {
+  return [new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId(`wgn_toss:${gameId}`).setLabel('Coin Toss for Home').setEmoji('🪙').setStyle(ButtonStyle.Primary).setDisabled(disabled),
+    new ButtonBuilder().setCustomId(`wgn_swap:${gameId}`).setLabel('Request Swap').setEmoji('🔁').setStyle(ButtonStyle.Secondary).setDisabled(disabled),
+  )];
+}
+
+function buildProvisionalHomeAwayText(game) {
+  return `🏠 **Provisional home/away:** ${game.away_team_name} @ **${game.home_team_name}** (home).\n` +
+    `Either owner can flip a **Coin Toss** to decide it, or **Request Swap** (the other owner confirms). ` +
+    `It locks automatically once **Game Started** is pressed or after ${PROVISIONAL_HOME_AWAY_AUTOLOCK_MINUTES} minutes — the sportsbook line opens when it locks.`;
+}
+
+async function refreshGameCenterThreadHeader(guild, league, game) {
+  if (!game.thread_id) return;
+  const thread = await guild.channels.fetch(game.thread_id).catch(() => null);
+  if (!thread) return;
+  const leagueSlug = league.league_name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 20);
+  const safeName = `${leagueSlug ? leagueSlug + '-' : ''}${game.away_team_name}-at-${game.home_team_name}`.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'matchup';
+  await thread.setName(safeName).catch(() => null);
+  const messages = await thread.messages.fetch({ limit: 25 }).catch(() => null);
+  const header = messages?.find(m => m.author?.id === client.user?.id && m.components?.some(row => row.components?.some(c => String(c.customId || '').startsWith('gamecenter_report:'))));
+  if (header) {
+    const homeOwner = await findTeamOwnerByRoleId(guild, game.home_team_role_id).catch(() => null);
+    const awayOwner = await findTeamOwnerByRoleId(guild, game.away_team_role_id).catch(() => null);
+    await header.edit({ embeds: [buildGameCenterMatchupEmbed(league, game, homeOwner?.id, awayOwner?.id)] }).catch(() => null);
+  }
+}
+
+async function swapLeagueGameHomeAway(guild, league, gameId) {
+  const result = await pool.query(
+    `UPDATE league_games
+     SET home_team_role_id = away_team_role_id, away_team_role_id = home_team_role_id,
+         home_team_name = away_team_name, away_team_name = home_team_name,
+         swap_requested_by_user_id = NULL, updated_at = NOW()
+     WHERE id = $1 AND status != 'final' AND game_started_at IS NULL
+     RETURNING *`,
+    [gameId]
+  ).catch(() => ({ rows: [] }));
+  const game = result.rows[0] || null;
+  if (game) await refreshGameCenterThreadHeader(guild, league, game).catch(() => null);
+  return game;
+}
+
+// Locks home/away (idempotent — only the first caller wins) and, if the game
+// hasn't started, opens the sportsbook line that was held back while it was
+// provisional.
+async function lockProvisionalHomeAway(guild, league, gameId, note) {
+  const result = await pool.query(
+    `UPDATE league_games SET home_away_provisional = FALSE, swap_requested_by_user_id = NULL, updated_at = NOW()
+     WHERE id = $1 AND home_away_provisional = TRUE RETURNING *`,
+    [gameId]
+  ).catch(() => ({ rows: [] }));
+  const game = result.rows[0];
+  if (!game) return null;
+  if (game.status !== 'final' && !game.game_started_at) {
+    await createAutoSportsbookForLeagueGame(makeLeagueActorContext(guild, null), game, league)
+      .catch(error => console.error('[7J-BATCH2] Sportsbook line after home/away lock failed:', error?.message || error));
+  }
+  if (game.thread_id && game.home_away_message_id) {
+    const thread = await guild.channels.fetch(game.thread_id).catch(() => null);
+    const message = thread ? await thread.messages.fetch(game.home_away_message_id).catch(() => null) : null;
+    if (message) await message.edit({ content: `🏠 **Home/away locked:** ${game.away_team_name} @ **${game.home_team_name}** (home). ${note || ''}`.trim(), components: [] }).catch(() => null);
+  }
+  return game;
+}
+
+async function runGameCenterHelpersSweep() {
+  // 1. Who's Got Next calls past their 30 minutes.
+  const expired = await pool.query(
+    `UPDATE whogotnext_calls SET status = 'expired' WHERE status = 'open' AND expires_at < NOW() RETURNING *`
+  ).catch(() => ({ rows: [] }));
+  for (const call of expired.rows || []) {
+    const guild = client.guilds.cache.get(call.guild_id);
+    if (guild) await editWhoGotNextCallMessage(guild, call, `~~🙋 ${call.poster_team_name} was looking for a game~~ — expired with no taker.`);
+  }
+
+  // 2. Provisional home/away that nobody settled, or whose game has started.
+  const provisional = await pool.query(
+    `SELECT * FROM league_games WHERE home_away_provisional = TRUE
+       AND (game_started_at IS NOT NULL OR status = 'final' OR created_at < NOW() - make_interval(mins => $1::int))`,
+    [PROVISIONAL_HOME_AWAY_AUTOLOCK_MINUTES]
+  ).catch(() => ({ rows: [] }));
+  for (const game of provisional.rows || []) {
+    const guild = client.guilds.cache.get(game.guild_id);
+    const league = guild ? await getLeagueById(game.league_id).catch(() => null) : null;
+    if (guild && league) await lockProvisionalHomeAway(guild, league, game.id, game.game_started_at ? '(locked when the game started)' : '(no change requested)');
+  }
+
+  // 3. Logged games the opponent never answered — straight to staff.
+  const stale = await pool.query(
+    `UPDATE league_logged_games SET status = 'escalated'
+     WHERE status = 'pending' AND created_at < NOW() - make_interval(hours => $1::int) RETURNING *`,
+    [LOGGED_GAME_CONFIRM_HOURS]
+  ).catch(() => ({ rows: [] }));
+  for (const log of stale.rows || []) {
+    const guild = client.guilds.cache.get(log.guild_id);
+    const league = guild ? await getLeagueById(log.league_id).catch(() => null) : null;
+    if (guild && league) await escalateLoggedGameToStaff(guild, league, log, `opponent didn't respond within ${LOGGED_GAME_CONFIRM_HOURS} hours`);
+  }
+}
+
+function startGameCenterHelpersLoop() {
+  setInterval(() => {
+    runGameCenterHelpersSweep().catch(err => console.error('[7J-BATCH2] Sweep failed:', err?.message || err));
+  }, 60 * 1000);
+}
+
 function buildGameCenterPanelEmbed(league, openGames) {
   const NL = String.fromCharCode(10);
   const embed = new EmbedBuilder()
@@ -37709,6 +38862,12 @@ function buildGameCenterPanelComponents(leagueId, isOpenSchedule = true) {
       new ButtonBuilder().setCustomId('gamecenter_add:' + leagueId).setLabel('Add Game').setEmoji('➕').setStyle(ButtonStyle.Success),
     ),
   ];
+  // 7J-BATCH2: Log a Played Game (open-schedule only — structured leagues'
+  // games come from Advance) + Results for everyone.
+  if (isOpenSchedule) {
+    rows[0].addComponents(new ButtonBuilder().setCustomId('gamecenter_log:' + leagueId).setLabel('Log a Played Game').setEmoji('📝').setStyle(ButtonStyle.Primary));
+  }
+  rows[0].addComponents(new ButtonBuilder().setCustomId('results_view:' + leagueId).setLabel('Results').setEmoji('📋').setStyle(ButtonStyle.Secondary));
   // 7J-PREGAMETOOLS: relocated here from the matchup thread, per Hxxdie —
   // both are useful before a matchup even exists (Coin Toss for home/away
   // on an odd-matchup-count schedule, Who's Got Next to signal availability
